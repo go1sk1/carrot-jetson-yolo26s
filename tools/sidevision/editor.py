@@ -39,6 +39,9 @@ class Editor(tk.Toplevel):
         self.dirty, self.busy, self.playing = False, False, False
         self.drag, self.photo, self.picture = None, None, None
         self.play_job = None
+        self.autosave_job = None
+        self.store = None
+        self.restore_backup = None
         self.events = queue.Queue()
         self.title('Sidevision · 정답 편집 / 학습 자료')
         self.geometry(f'{min(1280, self.winfo_screenwidth()-60)}x{min(800, self.winfo_screenheight()-100)}+20+20')
@@ -81,6 +84,8 @@ class Editor(tk.Toplevel):
         toolbar = ttk.Frame(self); toolbar.pack(fill='x', padx=10)
         ttk.Button(toolbar, text='편집 저장', command=self.save).pack(side='left', padx=3)
         ttk.Button(toolbar, text='편집 불러오기', command=self.load).pack(side='left', padx=3)
+        self.save_status = tk.StringVar(value='자동 저장 준비 중')
+        ttk.Label(toolbar, textvariable=self.save_status).pack(side='right', padx=8)
         self.split = ttk.Combobox(toolbar, values=['train', 'val', 'test'], state='readonly', width=8); self.split.current(0); self.split.pack(side='left', padx=8)
         ttk.Button(toolbar, text='검토 완료 장면으로 학습 자료 생성', command=self.export).pack(side='left')
         ttk.Label(toolbar, text='train 학습 / val 검증 / test 최종 시험').pack(side='left', padx=8)
@@ -97,6 +102,21 @@ class Editor(tk.Toplevel):
         self.canvas.bind('<B1-Motion>', self.motion)
         self.canvas.bind('<ButtonRelease-1>', self.release)
         self.protocol('WM_DELETE_WINDOW', self.close)
+        try:
+            from .autosave import DraftStore
+            self.store = DraftStore(directory / 'annotations-autosave.sqlite3')
+            if self.store.document is not None:
+                self.validate_document(self.store.document)
+                self.annotations = {f['index']:f for f in self.store.document['frames']}
+                self.restore_backup = copy.deepcopy(self.store.document)
+                self.save_status.set(f'자동 복원 완료 · {len(self.annotations)}장')
+            else:
+                self.save_status.set('자동 저장 켜짐')
+        except Exception as e:
+            if self.store: self.store.close()
+            self.store = None
+            self.save_status.set('자동 저장 사용 불가 · 수동 저장 필요')
+            messagebox.showerror('자동 저장 확인 필요',str(e),parent=self)
         self.show(0)
         self.poll_job = self.after(100, self.poll)
 
@@ -157,6 +177,7 @@ class Editor(tk.Toplevel):
             self.annotations[f['index']] = {k:f[k] for k in ('index','width','height','source_time_s')}
             self.active().update(boxes=boxes, reviewed=False, note='', issue='normal')
             self.dirty = True
+            self.autosave()
         self.message.set('편집 중: 드래그로 상자 추가 / 목록 선택 후 종류·좌표 수정')
         self.refresh()
 
@@ -205,6 +226,7 @@ class Editor(tk.Toplevel):
         self.active()['reviewed'] = False
         self.dirty = True
         self.refresh()
+        self.autosave()
 
     def apply_box(self):
         if self.selected is None or not self.active(): return
@@ -253,10 +275,15 @@ class Editor(tk.Toplevel):
             self.reviewed.set(False); self.message.set('먼저 이 장면 편집을 누르세요.'); return
         self.playing = False
         self.active()['reviewed'] = self.reviewed.get(); self.dirty = True; self.refresh()
+        self.autosave()
 
     def note_changed(self,*args):
         a = self.active()
-        if a and a.get('note','') != self.note.get(): a['note'] = self.note.get(); self.dirty = True
+        if a and a.get('note','') != self.note.get():
+            a['note'] = self.note.get(); self.dirty = True
+            if self.autosave_job: self.after_cancel(self.autosave_job)
+            self.save_status.set('자동 저장 대기…')
+            self.autosave_job = self.after(350, self.autosave)
 
     def jump_saved(self,event=None):
         chosen = self.saved.current()
@@ -267,6 +294,7 @@ class Editor(tk.Toplevel):
     def remove_frame(self):
         if self.active() and messagebox.askyesno('장면 제외','현재 장면의 편집을 제외할까요?',parent=self):
             del self.annotations[self.frame()['index']]; self.selected=None; self.dirty=True; self.refresh()
+            self.autosave()
 
     def document(self, reviewed=False):
         return {'schema':'sidevision-annotations-v1', **{k:self.meta[k] for k in ('source_identity','source_name','inputs','source_fps')},
@@ -275,27 +303,54 @@ class Editor(tk.Toplevel):
     def save(self):
         target = self.directory / f'annotations-desktop-{time.time_ns()}.json'
         target.write_text(json.dumps(self.document(),ensure_ascii=False,indent=2),encoding='utf-8')
+        self.autosave()
         self.dirty=False; self.message.set(f'편집 저장 완료: {target}'); return target
+
+    def autosave(self):
+        if self.autosave_job:
+            self.after_cancel(self.autosave_job); self.autosave_job=None
+        if not self.store:
+            self.save_status.set('자동 저장 사용 불가 · 수동 저장 필요')
+            return False
+        try:
+            if self.restore_backup is not None:
+                backup=self.directory/f'annotations-autosave-backup-{time.time_ns()}.json'
+                with backup.open('x',encoding='utf-8') as stream:
+                    json.dump(self.restore_backup,stream,ensure_ascii=False,indent=2)
+                self.restore_backup=None
+            self.store.save(self.document())
+            self.dirty=False
+            self.save_status.set('자동 저장 완료 · '+time.strftime('%H:%M:%S'))
+            return True
+        except Exception as e:
+            self.dirty=True
+            self.save_status.set('자동 저장 실패 · 편집 저장 필요')
+            self.message.set(str(e))
+            return False
+
+    def validate_document(self, doc):
+        if doc.get('source_identity')!=self.meta['source_identity'] or doc.get('inputs')!=self.meta['inputs']:
+            raise ValueError('다른 원본의 정답 자료입니다.')
+        check=copy.deepcopy(doc)
+        for f in check['frames']:
+            if type(f.get('reviewed')) is not bool: raise ValueError('검토 상태가 잘못되었습니다.')
+            f['reviewed']=True
+        if check.get('schema')!='sidevision-annotations-v1': raise ValueError('지원하지 않는 정답 파일입니다.')
+        if check['frames']: validate_annotations(check)
+        known={f['index']:(f['width'],f['height']) for f in self.frames}
+        if any(known.get(f['index'])!=(f['width'],f['height']) for f in doc['frames']):
+            raise ValueError('보고서에 없는 프레임입니다.')
 
     def load(self):
         path = filedialog.askopenfilename(parent=self, initialdir=self.directory, filetypes=[('정답 JSON','*.json')])
         if not path: return
         try:
             doc = json.loads(Path(path).read_text(encoding='utf-8-sig'))
-            if doc.get('source_identity')!=self.meta['source_identity'] or doc.get('inputs')!=self.meta['inputs']:
-                raise ValueError('다른 원본의 정답 자료입니다.')
-            check = copy.deepcopy(doc)
-            for f in check['frames']:
-                if type(f.get('reviewed')) is not bool: raise ValueError('검토 상태가 잘못되었습니다.')
-                f['reviewed']=True
-            if check.get('schema') != 'sidevision-annotations-v1': raise ValueError('지원하지 않는 정답 파일입니다.')
-            if check['frames']: validate_annotations(check)
-            known={f['index']:(f['width'],f['height']) for f in self.frames}
-            if any(known.get(f['index'])!=(f['width'],f['height']) for f in doc['frames']):
-                raise ValueError('보고서에 없는 프레임입니다.')
+            self.validate_document(doc)
             if self.dirty and not messagebox.askyesno('불러오기','저장하지 않은 편집을 교체할까요?',parent=self): return
-            self.annotations={f['index']:f for f in doc['frames']}; self.dirty=False; self.selected=None
+            self.annotations={f['index']:f for f in doc['frames']}; self.dirty=True; self.selected=None
             self.refresh(); self.message.set(f'불러옴: {path}')
+            self.autosave()
         except Exception as e: messagebox.showerror('불러오기 실패',str(e),parent=self)
 
     def export(self):
@@ -330,10 +385,14 @@ class Editor(tk.Toplevel):
         if self.busy:
             messagebox.showinfo('저장 중','학습 자료 생성 완료 후 닫아 주세요.',parent=self); return False
         if self.dirty:
+            self.autosave()
+        if self.dirty:
             answer=messagebox.askyesnocancel('편집 저장','수정한 정답을 저장하고 닫을까요?',parent=self)
             if answer is None: return False
             if answer: self.save()
         self.playing=False
+        if self.autosave_job: self.after_cancel(self.autosave_job)
+        if self.store: self.store.close()
         if self.play_job is not None: self.after_cancel(self.play_job)
         self.after_cancel(self.poll_job)
         self.cap.release(); self.destroy(); return True

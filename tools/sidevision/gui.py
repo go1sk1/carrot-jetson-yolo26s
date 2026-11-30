@@ -134,6 +134,10 @@ def launch():
             candidate = Path(path).parent
         try:
             from .editor import Editor
+            for editor in editors:
+                if editor.winfo_exists() and editor.directory.resolve() == candidate.resolve():
+                    editor.deiconify(); editor.lift(); editor.focus_force()
+                    return
             editor = Editor(root, candidate, source.get())
             editors.append(editor)
             selected_result = candidate
