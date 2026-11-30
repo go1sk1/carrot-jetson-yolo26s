@@ -2,6 +2,7 @@
 <title>Sidevision 영상 시험 결과</title>
 <style>
 body{margin:0;background:#111827;color:#e5e7eb;font:15px system-ui}main{max-width:1250px;margin:auto;padding:24px}h1{margin:0;font-size:26px}p{color:#b6c3d6}button,select,input{font:inherit;padding:8px;border:1px solid #475569;border-radius:6px;background:#1e293b;color:white}button{cursor:pointer}header,.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}.badge{color:#7dd3fc}#stage{position:relative;background:black}video{width:100%;display:block;max-height:70vh}canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}#seek{width:100%}.cards{display:flex;gap:12px;flex-wrap:wrap;margin:18px 0}.card{background:#1e293b;padding:16px;border-radius:8px;flex:1;min-width:160px}strong{display:block;font-size:23px;margin-top:6px}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:9px;border-bottom:1px solid #334155}#error{color:#fca5a5}small{color:#a5b4c6}.legendA{color:#5eead4}.legendB{color:#fbbf24}
+.objects-panel{height:280px;overflow:auto;scrollbar-gutter:stable;border:1px solid #334155;border-radius:8px;overflow-anchor:none} .objects-panel table{table-layout:fixed} .objects-panel th{position:sticky;top:0;background:#1e293b;z-index:1} .objects-panel td,.objects-panel th{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums} #position{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
 </style><main>
 <header><h1>Sidevision · 영상 시험 결과</h1><span class="badge">녹화 영상 분석 · 차량 제어 없음</span></header>
 <p id="description"></p><p id="error" role="alert"></p>
@@ -11,7 +12,7 @@ body{margin:0;background:#111827;color:#e5e7eb;font:15px system-ui}main{max-widt
 <div class="controls"><label><input id="boxes" type="checkbox" checked> 검출 박스</label><label><input id="trails" type="checkbox" checked> 추적 경로</label><label>비교 결과 B (.jsonl) <input id="compare" type="file" accept=".jsonl"></label></div>
 <small>청록색=A, 노란색=B. 동일 입력·프레임·임계값의 결과만 비교합니다. 검출 수가 많다고 정확도가 높은 것은 아닙니다. 추적 번호는 간단한 IoU 추적 결과이며 실제 차량 신원이나 거리·속도를 뜻하지 않습니다.</small>
 <div class="cards" id="metrics"></div><p id="comparison"></p>
-<table><thead><tr><th>결과</th><th>추적 번호</th><th>종류</th><th>신뢰도</th><th>최초 관측(영상 시간)</th></tr></thead><tbody id="objects"></tbody></table>
+<div class="objects-panel" role="region" aria-label="현재 프레임 검출 결과" tabindex="0"><table><thead><tr><th>결과</th><th>추적 번호</th><th>종류</th><th>신뢰도</th><th>최초 관측(영상 시간)</th></tr></thead><tbody id="objects"></tbody></table></div>
 </main><script>
 const data=/*RESULT_DATA*/null;
 const $=id=>document.getElementById(id), video=$('video'), canvas=$('overlay'), ctx=canvas.getContext('2d');
