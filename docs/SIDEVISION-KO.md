@@ -96,3 +96,7 @@ python -m unittest tools.sidevision.test_core
 원본 영상/결과/가중치는 Git에 올리지 않습니다. `sidevision-data/`, `.venv/`, `*.pt`, `*.engine`은 제외합니다.
 Ultralytics 라이브러리와 공식 모델은 AGPL-3.0/상용 라이선스 정책을 따릅니다.
 [라이선스 안내](https://www.ultralytics.com/license). 이 저장소를 Fork했다고 모델 라이선스가 바뀌지는 않습니다.
+
+### Windows DLL 검색
+Codex 번들 Python으로 만든 가상환경은 일반 실행 시 Microsoft C++ DLL 경로가 빠질 수 있습니다. 시험도구가 해당 Python 패키지 안의 런타임 경로를 프로세스에 등록합니다. 시스템 PATH와 Jetson 환경은 변경하지 않습니다. Codex 런타임 제거·업데이트로 가상환경의 원본 Python이 사라지면 가상환경을 다시 만들어야 합니다.
+

@@ -6,6 +6,8 @@ from pathlib import Path
 
 
 def main():
+    from .runtime import configure_runtime
+    configure_runtime()
     config = Path(os.environ.get('YOLO_CONFIG_DIR', Path(__file__).resolve().parents[2] / 'sidevision-data' / 'config'))
     (config / 'Ultralytics').mkdir(parents=True, exist_ok=True)
     os.environ['YOLO_CONFIG_DIR'] = str(config)

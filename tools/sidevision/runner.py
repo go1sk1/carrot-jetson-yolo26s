@@ -11,6 +11,8 @@ IMAGE_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
 
 
 def analyze(args):
+    from .runtime import configure_runtime
+    configure_runtime()
     import cv2
     import imageio_ffmpeg
     import numpy as np
