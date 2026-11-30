@@ -27,6 +27,13 @@ def main():
     run.add_argument('--classes', default='0,1,2,3,5,7', help='COCO: 사람,자전거,차,오토바이,버스,트럭')
     run.add_argument('--live-preview', action='store_true', help='GUI용 분석 프레임 미리보기 전송')
     sub.add_parser('ui', help='파일 선택 창 열기')
+    refresh = sub.add_parser('refresh-report', help='재분석 없이 완료 보고서 화면 갱신')
+    refresh.add_argument('directory', type=Path)
+    dataset = sub.add_parser('export-dataset', help='검토 완료 정답과 원본으로 YOLO 이미지/라벨 생성')
+    dataset.add_argument('annotations', type=Path)
+    dataset.add_argument('--source', type=Path, required=True)
+    dataset.add_argument('--output', type=Path, required=True)
+    dataset.add_argument('--split', choices=['train', 'val', 'test'], default='train')
     export = sub.add_parser('export', help='실제 Jetson에서 TensorRT FP16 엔진 생성')
     export.add_argument('--model', default='yolo26s.pt')
     export.add_argument('--imgsz', type=int, default=640)
@@ -38,6 +45,12 @@ def main():
     if args.command == 'ui':
         from .gui import launch
         launch()
+    elif args.command == 'refresh-report':
+        from .reports import refresh_report
+        print(refresh_report(args.directory))
+    elif args.command == 'export-dataset':
+        from .dataset import export_dataset
+        print(export_dataset(args.annotations, args.source, args.output, args.split))
     elif args.command == 'analyze':
         if args.stride < 1 or args.max_frames < 0 or args.imgsz < 32 or not 0 < args.conf < 1 or not math.isfinite(args.fps) or args.fps < 0:
             p.error('stride>=1, max-frames>=0, imgsz>=32, 0<conf<1, fps>=0 필요')
