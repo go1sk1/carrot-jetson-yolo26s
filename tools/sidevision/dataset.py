@@ -14,7 +14,7 @@ def validate_annotations(document):
         raise ValueError('지원하지 않는 정답 파일 형식입니다.')
     frames = document.get('frames', [])
     if not frames:
-        raise ValueError('검토 완료된 장면이 없습니다.')
+        raise ValueError('학습에 포함된 장면이 없습니다.')
     seen = set()
     for frame in frames:
         index = frame['index']
@@ -22,7 +22,7 @@ def validate_annotations(document):
             raise ValueError('프레임 번호가 잘못되었거나 중복되었습니다.')
         seen.add(index)
         if frame.get('reviewed') is not True:
-            raise ValueError('모든 장면을 검토 완료로 표시하세요.')
+            raise ValueError('내보낼 장면을 학습 포함으로 표시하세요.')
         w, h = frame['width'], frame['height']
         if type(w) is not int or type(h) is not int or min(w, h) <= 0:
             raise ValueError('해상도가 잘못되었습니다.')
@@ -101,13 +101,23 @@ def export_dataset(annotations, source, output, split='train'):
                 raise OSError('학습 이미지 저장 실패')
             (label_dir / (name + '.txt')).write_text(yolo_labels(frame), encoding='utf-8')
         (output / 'annotations.json').write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding='utf-8')
+        origins = {}
+        for frame in frames:
+            origin = frame.get('annotation_origin', 'legacy_reviewed')
+            origins[origin] = origins.get(origin, 0) + 1
+        (output / 'label-provenance.json').write_text(json.dumps({
+            'frames_by_origin': origins,
+            'note': 'model_unreviewed는 사람이 확인하지 않은 모델 예측입니다. user_edited도 일부 상자 수정이며 장면 전체 정답 보증이 아닙니다.',
+            'human_ground_truth_guaranteed': False}, ensure_ascii=False, indent=2), encoding='utf-8')
         (output / 'classes.json').write_text(json.dumps({'names': list(CLASSES.values()), 'original_coco_ids': list(CLASSES)}, indent=2), encoding='utf-8')
         (output / 'dataset.yaml.example').write_text(
             '# 다른 주행의 train/val/test를 구성한 뒤 경로를 지정하고 dataset.yaml로 저장하세요.\n'
             'path: /absolute/path/to/combined-dataset\ntrain: images/train\nval: images/val\ntest: images/test\n'
             'names:\n' + ''.join(f'  {i}: {name}\n' for i, name in enumerate(CLASSES.values())), encoding='utf-8')
         (output / 'README.txt').write_text(
-            f'검토 완료 {len(frames)}개 장면 / {split}\n'
+            f'학습 포함 {len(frames)}개 장면 / {split}\n'
+            'label-provenance.json에서 수정한 장면과 미검토 모델 초안의 수를 확인하세요.\n'
+            '모델 초안은 정답 검증이 아닙니다. 정확도 평가는 별도 사람이 확인한 시험 자료로 하세요.\n'
             'YOLO 정답: 0 person, 1 bicycle, 2 car, 3 motorcycle, 4 bus, 5 truck\n'
             '한 원본의 모든 장면은 같은 분할에 유지하세요. 같은 주행의 다른 파일도 같은 분할에 묶으세요.\n'
             '이 자료는 하나의 분할입니다. 다른 주행으로 train/val/test를 구성한 뒤 학습하세요.\n'

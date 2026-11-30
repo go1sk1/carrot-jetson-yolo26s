@@ -9,6 +9,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from .dataset import CLASSES, export_dataset, validate_annotations
+from .annotations import model_annotation, restore_policy, included_frames, is_included
+from .candidates import suggest_candidates
+from .core import iou
 
 LABELS = ['사람', '자전거', '자동차', '오토바이', '버스', '트럭']
 
@@ -42,11 +45,16 @@ class Editor(tk.Toplevel):
         self.autosave_job = None
         self.store = None
         self.restore_backup = None
+        self.candidates = None
+        self.candidate_focus = None
+        self.dismissed_candidates = set()
+        self.candidate_window = None
+        self.include_low_candidates = tk.BooleanVar(value=False)
         self.events = queue.Queue()
         self.title('Sidevision · 정답 편집 / 학습 자료')
         self.geometry(f'{min(1280, self.winfo_screenwidth()-60)}x{min(800, self.winfo_screenheight()-100)}+20+20')
         self.minsize(960, 700)
-        ttk.Label(self, text='영상에서 장면 선택 → 상자 수정 → 검토 완료 → 학습 자료 생성', font=('', 15)).pack(pady=8)
+        ttk.Label(self, text='영상에서 장면 선택 → 상자 수정 (자동 저장·학습 포함) → 학습 자료 생성', font=('', 15)).pack(pady=8)
         ttk.Label(self, text=f'{directory.name} · {self.meta["source_name"]}').pack()
         body = ttk.Frame(self); body.pack(fill='both', expand=True, padx=10, pady=8)
         left = ttk.Frame(body); left.pack(side='left', fill='both', expand=True)
@@ -60,8 +68,10 @@ class Editor(tk.Toplevel):
         nav = ttk.Frame(left); nav.pack()
         for label, command in [('이전', lambda: self.show(self.index-1)), ('재생 / 정지', self.toggle_play), ('다음', lambda: self.show(self.index+1)), ('이 장면 편집', self.edit)]:
             ttk.Button(nav, text=label, command=command).pack(side='left', padx=3)
+        ttk.Button(nav, text='수정 후보 추천', command=self.open_candidates).pack(side='left', padx=3)
+        ttk.Button(nav, text='다음 수정 후보', command=self.next_candidate).pack(side='left', padx=3)
         ttk.Label(right, text='정답 상자 · 목록에서 선택').pack(anchor='w')
-        self.boxes = tk.Listbox(right, height=10, exportselection=False)
+        self.boxes = tk.Listbox(right, height=7, exportselection=False)
         self.boxes.pack(fill='x'); self.boxes.bind('<<ListboxSelect>>', self.select_box)
         self.kind = ttk.Combobox(right, values=LABELS, state='readonly'); self.kind.current(2); self.kind.pack(fill='x', pady=6)
         self.mode = ttk.Combobox(right, values=['드래그하여 추가', '선택 상자 다시 그리기'], state='readonly'); self.mode.current(0); self.mode.pack(fill='x')
@@ -73,7 +83,11 @@ class Editor(tk.Toplevel):
         ttk.Button(right, text='좌표·종류 적용', command=self.apply_box).pack(fill='x')
         ttk.Button(right, text='선택 상자 삭제', command=self.delete_box).pack(fill='x', pady=4)
         self.reviewed = tk.BooleanVar()
-        ttk.Checkbutton(right, text='대상 물체 모두 검토 완료 (0개 포함)', variable=self.reviewed, command=self.review).pack(anchor='w', pady=8)
+        ttk.Checkbutton(right, text='이 장면을 학습에 포함', variable=self.reviewed, command=self.review).pack(anchor='w', pady=5)
+        self.include_untouched = tk.BooleanVar(value=True)
+        ttk.Checkbutton(right, text='손대지 않은 장면도 학습에 포함', variable=self.include_untouched, command=self.policy_changed).pack(anchor='w')
+        self.policy_text = tk.StringVar()
+        ttk.Label(right, textvariable=self.policy_text).pack(anchor='w')
         ttk.Label(right, text='메모 (오탐 / 누락 / 수정 내용)').pack(anchor='w')
         self.note = tk.StringVar(); self.note.trace_add('write', self.note_changed)
         ttk.Entry(right, textvariable=self.note).pack(fill='x')
@@ -87,7 +101,7 @@ class Editor(tk.Toplevel):
         self.save_status = tk.StringVar(value='자동 저장 준비 중')
         ttk.Label(toolbar, textvariable=self.save_status).pack(side='right', padx=8)
         self.split = ttk.Combobox(toolbar, values=['train', 'val', 'test'], state='readonly', width=8); self.split.current(0); self.split.pack(side='left', padx=8)
-        ttk.Button(toolbar, text='검토 완료 장면으로 학습 자료 생성', command=self.export).pack(side='left')
+        ttk.Button(toolbar, text='포함 장면으로 학습 자료 생성', command=self.export).pack(side='left')
         ttk.Label(toolbar, text='train 학습 / val 검증 / test 최종 시험').pack(side='left', padx=8)
         source_row = ttk.Frame(self); source_row.pack(fill='x', padx=10, pady=6)
         ttk.Label(source_row, text='분석한 원본').pack(side='left')
@@ -107,7 +121,9 @@ class Editor(tk.Toplevel):
             self.store = DraftStore(directory / 'annotations-autosave.sqlite3')
             if self.store.document is not None:
                 self.validate_document(self.store.document)
-                self.annotations = {f['index']:f for f in self.store.document['frames']}
+                self.annotations, include = restore_policy(self.store.document, self.frames)
+                self.include_untouched.set(include)
+                self.dismissed_candidates = set(self.store.document.get('dismissed_candidates', []))
                 self.restore_backup = copy.deepcopy(self.store.document)
                 self.save_status.set(f'자동 복원 완료 · {len(self.annotations)}장')
             else:
@@ -136,6 +152,7 @@ class Editor(tk.Toplevel):
         if self.play_job is not None:
             self.after_cancel(self.play_job); self.play_job=None
         self.drag = None
+        self.candidate_focus = None
         index = max(0, min(len(self.frames)-1, int(index)))
         self.cap.set(self.cv2.CAP_PROP_POS_FRAMES, index)
         ok, image = self.cap.read()
@@ -169,13 +186,8 @@ class Editor(tk.Toplevel):
         self.playing = False
         f = self.frame()
         if not self.active():
-            boxes = []
-            for d in f['detections']:
-                if d['class_id'] not in CLASSES: continue
-                b = [max(0, min(f['width'] if i%2==0 else f['height'], v)) for i,v in enumerate(d['box'])]
-                if b[0] < b[2] and b[1] < b[3]: boxes.append({'class_id': d['class_id'], 'box': b})
-            self.annotations[f['index']] = {k:f[k] for k in ('index','width','height','source_time_s')}
-            self.active().update(boxes=boxes, reviewed=False, note='', issue='normal')
+            self.annotations[f['index']] = model_annotation(f)
+            self.active()['reviewed'] = self.include_untouched.get()
             self.dirty = True
             self.autosave()
         self.message.set('편집 중: 드래그로 상자 추가 / 목록 선택 후 종류·좌표 수정')
@@ -186,11 +198,15 @@ class Editor(tk.Toplevel):
         self.boxes.delete(0, 'end')
         for i,b in enumerate(a['boxes'] if a else []):
             self.boxes.insert('end', f"{i+1}. {LABELS[list(CLASSES).index(b['class_id'])]} · {', '.join(f'{v:.1f}' for v in b['box'])}")
-        self.reviewed.set(bool(a and a['reviewed']))
+        self.reviewed.set(is_included(a, self.include_untouched.get()))
         self.note.set(a.get('note','') if a else '')
         self.saved_indices = sorted(self.annotations)
-        self.saved['values'] = [f"{i}번 · {'검토 완료' if self.annotations[i]['reviewed'] else '미검토'}" for i in self.saved_indices]
-        self.saved.set(f'저장 {len(self.annotations)}장 / 검토 완료 {sum(a["reviewed"] for a in self.annotations.values())}장')
+        self.saved['values'] = [f"{i}번 · {'학습 포함' if is_included(self.annotations[i],self.include_untouched.get()) else '제외'}" for i in self.saved_indices]
+        self.saved.set(f'개별 설정 {len(self.annotations)}장')
+        total = sum(is_included(a,self.include_untouched.get()) for a in self.annotations.values())
+        untouched = len(self.frames)-len(self.annotations)
+        if self.include_untouched.get(): total += untouched
+        self.policy_text.set(f'학습 포함 {total}/{len(self.frames)}장 · 미수정은 모델 초안')
         if self.selected is not None and a and self.selected < len(a['boxes']):
             self.boxes.selection_set(self.selected)
             self.select_box()
@@ -210,6 +226,8 @@ class Editor(tk.Toplevel):
         a = self.active()
         for i,b in enumerate(a['boxes'] if a else self.frame()['detections']):
             x1,y1,x2,y2 = b['box']; color = '#fbbf24' if i==self.selected else '#a78bfa' if a else '#5eead4'
+            if self.candidate_focus and iou(b['box'], self.candidate_focus['box']) > .95:
+                color = '#ff8c42'
             self.canvas.create_rectangle(x+x1*sx,y+y1*sy,x+x2*sx,y+y2*sy,outline=color,width=2)
             self.canvas.create_text(x+x1*sx,y+max(0,y1*sy-16),text=f"{i+1} {CLASSES.get(b['class_id'], b.get('label','?'))}",anchor='nw',fill=color)
 
@@ -223,7 +241,9 @@ class Editor(tk.Toplevel):
         self.render()
 
     def changed(self):
-        self.active()['reviewed'] = False
+        self.active()['reviewed'] = True
+        self.active()['annotation_origin'] = 'user_edited'
+        self.active()['inclusion_explicit'] = True
         self.dirty = True
         self.refresh()
         self.autosave()
@@ -271,10 +291,18 @@ class Editor(tk.Toplevel):
         self.changed()
 
     def review(self):
+        include = self.reviewed.get()
         if not self.active():
-            self.reviewed.set(False); self.message.set('먼저 이 장면 편집을 누르세요.'); return
+            self.annotations[self.frame()['index']] = model_annotation(self.frame())
         self.playing = False
-        self.active()['reviewed'] = self.reviewed.get(); self.dirty = True; self.refresh()
+        self.active()['reviewed'] = include; self.dirty = True
+        self.active()['inclusion_explicit'] = True
+        self.refresh()
+        self.autosave()
+
+    def policy_changed(self):
+        self.dirty = True
+        self.refresh()
         self.autosave()
 
     def note_changed(self,*args):
@@ -292,13 +320,99 @@ class Editor(tk.Toplevel):
             self.show(next(i for i,f in enumerate(self.frames) if f['index']==frame_index))
 
     def remove_frame(self):
-        if self.active() and messagebox.askyesno('장면 제외','현재 장면의 편집을 제외할까요?',parent=self):
-            del self.annotations[self.frame()['index']]; self.selected=None; self.dirty=True; self.refresh()
-            self.autosave()
+        self.reviewed.set(False)
+        self.review()
+        self.message.set('현재 장면을 학습에서 제외했습니다. 수정한 상자는 보존됩니다.')
+
+    def pending_candidates(self):
+        if self.candidates is None:
+            self.candidates = suggest_candidates(self.frames)
+        pending = []
+        for candidate in self.candidates:
+            if not self.include_low_candidates.get() and candidate['reasons'] == ['낮은 신뢰도']:
+                continue
+            if candidate['key'] in self.dismissed_candidates:
+                continue
+            annotation = self.annotations.get(candidate['frame_index'])
+            if annotation is not None:
+                if annotation.get('inclusion_explicit') and not annotation['reviewed']:
+                    continue
+                # A deleted/reclassified/redrawn box no longer needs the original suggestion.
+                if not any(b['class_id']==candidate['class_id'] and b['box']==candidate['box'] for b in annotation['boxes']):
+                    continue
+            pending.append(candidate)
+        return pending
+
+    def goto_candidate(self, candidate, edit=False):
+        self.show(candidate['position'])
+        self.candidate_focus = candidate
+        if edit:
+            self.edit()
+            matches = [(iou(b['box'],candidate['box']),i) for i,b in enumerate(self.active()['boxes'])
+                       if b['class_id']==candidate['class_id']]
+            if matches:
+                self.selected = max(matches)[1]
+                self.refresh()
+        self.render()
+        self.message.set(f"수정 후보 · 원본 {candidate['source_time_s']:.3f}초 · {' / '.join(candidate['reasons'])} · 오탐 확정이 아닙니다. 앞뒤 장면도 확인하세요.")
+
+    def next_candidate(self):
+        candidates = self.pending_candidates()
+        if not candidates:
+            self.message.set('남은 수정 후보가 없습니다. 후보가 없어도 인식이 정확하다는 뜻은 아닙니다.')
+            return
+        previous = self.candidate_focus['key'] if self.candidate_focus else None
+        index = next((i+1 for i,c in enumerate(candidates) if c['key']==previous),0) % len(candidates)
+        self.goto_candidate(candidates[index], edit=True)
+
+    def open_candidates(self):
+        if self.candidate_window is not None and self.candidate_window.winfo_exists():
+            self.candidate_window.destroy()
+        window = tk.Toplevel(self); self.candidate_window = window
+        window.title('Sidevision · 수정 후보 추천'); window.geometry('1000x440')
+        ttk.Label(window,text='잠깐 나타남: 최대 3개 연속 분석 프레임·주변 시간 0.35초 이하 / 낮은 신뢰도: 0.40 미만\n겹친 위치의 종류 변경도 표시합니다. 추천은 오탐 판정이 아니며 추적 끊김·가림·실제 출현일 수 있습니다.').pack(anchor='w',padx=10,pady=8)
+        frame = ttk.Frame(window); frame.pack(fill='both',expand=True,padx=10)
+        tree = ttk.Treeview(frame,columns=('time','index','class','confidence','reason'),show='headings',selectmode='browse')
+        for key,title,width in [('time','영상 시간',90),('index','프레임',70),('class','종류',100),('confidence','신뢰도',80),('reason','추천 이유',540)]:
+            tree.heading(key,text=title);tree.column(key,width=width,stretch=key=='reason')
+        scrollbar = ttk.Scrollbar(frame,orient='vertical',command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set);scrollbar.pack(side='right',fill='y');tree.pack(fill='both',expand=True)
+        rows = {}
+        count = tk.StringVar();ttk.Label(window,textvariable=count).pack(anchor='w',padx=10)
+        def refresh():
+            for item in tree.get_children():tree.delete(item)
+            rows.clear()
+            for c in self.pending_candidates():
+                rows[c['key']]=c
+                tree.insert('', 'end', iid=c['key'], values=(f"{c['source_time_s']:.3f}초",c['frame_index'],CLASSES.get(c['class_id'],str(c['class_id'])),f"{c['confidence']:.3f}",' / '.join(c['reasons'])))
+            count.set(f'남은 후보 {len(rows)}개 · 높은 우선순위부터 표시 · 선택하면 원본 장면으로 이동')
+        def chosen():
+            selected = tree.selection()
+            return rows.get(selected[0]) if selected else None
+        def select(event=None):
+            c=chosen()
+            if c:self.goto_candidate(c)
+        def edit(event=None):
+            c=chosen()
+            if c:
+                self.goto_candidate(c,edit=True);window.withdraw()
+        def dismiss():
+            c=chosen()
+            if c:
+                self.dismissed_candidates.add(c['key']);self.dirty=True;self.autosave();refresh()
+        ttk.Checkbutton(window, text='낮은 신뢰도만 있는 후보도 표시', variable=self.include_low_candidates, command=refresh).pack(anchor='w',padx=10)
+        tree.bind('<<TreeviewSelect>>',select);tree.bind('<Double-1>',edit)
+        buttons=ttk.Frame(window);buttons.pack(fill='x',padx=10,pady=8)
+        for title,command in [('선택 후보 편집',edit),('정상 확인 · 후보에서 제외',dismiss),('목록 새로고침',refresh)]:
+            ttk.Button(buttons,text=title,command=command).pack(side='left',padx=4)
+        refresh()
 
     def document(self, reviewed=False):
         return {'schema':'sidevision-annotations-v1', **{k:self.meta[k] for k in ('source_identity','source_name','inputs','source_fps')},
-                'frames':copy.deepcopy([self.annotations[i] for i in sorted(self.annotations) if not reviewed or self.annotations[i]['reviewed']])}
+                'inclusion_policy_version': 2, 'include_untouched': self.include_untouched.get(),
+                'dismissed_candidates': sorted(self.dismissed_candidates),
+                'frames':included_frames(self.frames, self.annotations, self.include_untouched.get()) if reviewed else
+                         copy.deepcopy([self.annotations[i] for i in sorted(self.annotations)])}
 
     def save(self):
         target = self.directory / f'annotations-desktop-{time.time_ns()}.json'
@@ -329,6 +443,8 @@ class Editor(tk.Toplevel):
             return False
 
     def validate_document(self, doc):
+        if type(doc.get('include_untouched', True)) is not bool or not isinstance(doc.get('dismissed_candidates', []), list) or any(not isinstance(k, str) for k in doc.get('dismissed_candidates', [])):
+            raise ValueError('학습 포함 설정 또는 후보 확인 정보가 잘못되었습니다.')
         if doc.get('source_identity')!=self.meta['source_identity'] or doc.get('inputs')!=self.meta['inputs']:
             raise ValueError('다른 원본의 정답 자료입니다.')
         check=copy.deepcopy(doc)
@@ -348,7 +464,10 @@ class Editor(tk.Toplevel):
             doc = json.loads(Path(path).read_text(encoding='utf-8-sig'))
             self.validate_document(doc)
             if self.dirty and not messagebox.askyesno('불러오기','저장하지 않은 편집을 교체할까요?',parent=self): return
-            self.annotations={f['index']:f for f in doc['frames']}; self.dirty=True; self.selected=None
+            self.annotations, include = restore_policy(doc, self.frames)
+            self.include_untouched.set(include)
+            self.dismissed_candidates = set(doc.get('dismissed_candidates', []))
+            self.dirty=True; self.selected=None
             self.refresh(); self.message.set(f'불러옴: {path}')
             self.autosave()
         except Exception as e: messagebox.showerror('불러오기 실패',str(e),parent=self)
