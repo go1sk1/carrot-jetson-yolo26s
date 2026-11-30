@@ -12,3 +12,5 @@ setup.json
 setup.private.json
 *-private.pem
 .venv/
+sidevision-data/
+*.pt

@@ -1,0 +1,61 @@
+import argparse
+import json
+import os
+import math
+from pathlib import Path
+
+
+def main():
+    config = Path(os.environ.get('YOLO_CONFIG_DIR', Path(__file__).resolve().parents[2] / 'sidevision-data' / 'config'))
+    (config / 'Ultralytics').mkdir(parents=True, exist_ok=True)
+    os.environ['YOLO_CONFIG_DIR'] = str(config)
+    os.environ.setdefault('YOLO_AUTOINSTALL', 'False')
+    p = argparse.ArgumentParser(description='Sidevision 녹화 영상 시험도구 (차량 제어 없음)')
+    sub = p.add_subparsers(dest='command', required=True)
+    run = sub.add_parser('analyze', help='영상 또는 이미지 폴더 분석')
+    run.add_argument('source', type=Path)
+    run.add_argument('--output', type=Path, required=True, help='새 결과 폴더 (기존 폴더 덮어쓰기 금지)')
+    run.add_argument('--model', default='yolo26s.pt', help='공식 모델 이름 또는 로컬 .pt/.engine')
+    run.add_argument('--device', default='cpu', help='PC 기능 시험: cpu / Jetson: 0')
+    run.add_argument('--imgsz', type=int, default=640)
+    run.add_argument('--conf', type=float, default=.25)
+    run.add_argument('--stride', type=int, default=1)
+    run.add_argument('--max-frames', type=int, default=0, help='분석 프레임 제한, 0=전체')
+    run.add_argument('--fps', type=float, default=0, help='영상 FPS 누락 시 또는 이미지 슬라이드 FPS')
+    run.add_argument('--classes', default='0,1,2,3,5,7', help='COCO: 사람,자전거,차,오토바이,버스,트럭')
+    sub.add_parser('ui', help='파일 선택 창 열기')
+    export = sub.add_parser('export', help='실제 Jetson에서 TensorRT FP16 엔진 생성')
+    export.add_argument('--model', default='yolo26s.pt')
+    export.add_argument('--imgsz', type=int, default=640)
+    export.add_argument('--workspace', type=float, default=2)
+    compare = sub.add_parser('compare', help='동일 입력의 두 실행 비교')
+    compare.add_argument('first', type=Path)
+    compare.add_argument('second', type=Path)
+    args = p.parse_args()
+    if args.command == 'ui':
+        from .gui import launch
+        launch()
+    elif args.command == 'analyze':
+        if args.stride < 1 or args.max_frames < 0 or args.imgsz < 32 or not 0 < args.conf < 1 or not math.isfinite(args.fps) or args.fps < 0:
+            p.error('stride>=1, max-frames>=0, imgsz>=32, 0<conf<1, fps>=0 필요')
+        from .runner import analyze
+        analyze(args)
+    elif args.command == 'export':
+        # No automatic JetPack/PyTorch upgrades. Engines must be built on the target.
+        import platform
+        if platform.system() != 'Linux' or platform.machine() not in ('aarch64', 'arm64'):
+            p.error('TensorRT 엔진은 실제 Jetson Linux ARM64에서 생성하세요.')
+        from ultralytics import YOLO
+        YOLO(args.model).export(format='engine', imgsz=args.imgsz, half=True, int8=False,
+                                batch=1, dynamic=False, device=0, workspace=args.workspace)
+    elif args.command == 'compare':
+        a, b = [json.loads((x / 'summary.json').read_text(encoding='utf-8')) for x in (args.first, args.second)]
+        for key in ('source_identity', 'source_fps', 'stride', 'frame_indices', 'classes', 'conf', 'imgsz'):
+            if a[key] != b[key]:
+                p.error(f'비교 조건 불일치: {key}')
+        print(json.dumps({'first': a, 'second': b,
+                          'note': '검출 수는 정확도가 아닙니다. 정답 라벨 없이 오탐/누락률을 계산하지 않습니다.'}, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()
