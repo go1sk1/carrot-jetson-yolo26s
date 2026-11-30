@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from .dataset import CLASSES, export_dataset, validate_annotations
 from .annotations import model_annotation, restore_policy, included_frames, is_included
 from .candidates import suggest_candidates
-from .core import iou
+from .core import iou, sha256
 
 LABELS = ['사람', '자전거', '자동차', '오토바이', '버스', '트럭']
 
@@ -56,7 +56,8 @@ class Editor(tk.Toplevel):
         self.training_cancel_requested = False
         self.training_settings_path = Path(__file__).resolve().parents[2]/'sidevision-data/config/training-settings.json'
         self.training_settings = {'validation_dataset':'','epochs':20,'batch':4,'imgsz':640,'device':'cpu',
-                                  'separate_drive_confirmed':False}
+                                  'separate_drive_confirmed':False,'cumulative':True,
+                                  'corpus_root':str(Path(__file__).resolve().parents[2]/'sidevision-data/training-library')}
         if self.training_settings_path.is_file():
             try:
                 self.training_settings.update(json.loads(self.training_settings_path.read_text(encoding='utf-8')))
@@ -112,6 +113,7 @@ class Editor(tk.Toplevel):
         ttk.Checkbutton(training_bar,text='train 자료 생성 후 YOLO26s 자동 학습',variable=self.auto_train).pack(side='left')
         ttk.Button(training_bar,text='자동 학습 설정',command=self.configure_training).pack(side='left',padx=8)
         ttk.Button(training_bar,text='학습 중단',command=self.cancel_training).pack(side='left')
+        ttk.Button(training_bar,text='누적 자료 관리',command=self.manage_corpus).pack(side='left',padx=6)
         ttk.Label(training_bar,text='val/test 자료 생성 시 학습하지 않습니다.').pack(side='left',padx=8)
         toolbar = ttk.Frame(self); toolbar.pack(fill='x', padx=10)
         ttk.Button(toolbar, text='편집 저장', command=self.save).pack(side='left', padx=3)
@@ -438,6 +440,7 @@ class Editor(tk.Toplevel):
         return {'schema':'sidevision-annotations-v1', **{k:self.meta[k] for k in ('source_identity','source_name','inputs','source_fps')},
                 'inclusion_policy_version': 2, 'include_untouched': self.include_untouched.get(),
                 'dismissed_candidates': sorted(self.dismissed_candidates),
+                'excluded_frame_indices': [i for i,a in self.annotations.items() if a.get('inclusion_explicit') and not a['reviewed']],
                 'frames':included_frames(self.frames, self.annotations, self.include_untouched.get()) if reviewed else
                          copy.deepcopy([self.annotations[i] for i in sorted(self.annotations)])}
 
@@ -549,7 +552,8 @@ class Editor(tk.Toplevel):
                     state=json.loads(state_file.read_text(encoding='utf-8')) if state_file.exists() else {}
                     if code!=0: raise RuntimeError(f"{state.get('error','학습 실행 실패')} · 로그: {target/'training.log'}")
                     if state.get('state')=='cancelled':self.events.put(f'학습 중단 · 부분 결과 보존: {self.training_target}')
-                    elif state.get('state')=='complete':self.events.put(f"학습 완료 · 새 모델: {state['model']} · 평가: {self.training_target/'training-result.json'}")
+                    elif state.get('state')=='unchanged':self.events.put(state['note'])
+                    elif state.get('state')=='complete':self.events.put(f"추가 학습 {state.get('training_frames','?')}장 완료 · {'검증 mAP 하락: 이전 모델과 비교 필요 · ' if state.get('validation_regressed') else ''}새 모델: {state['model']} · 평가: {self.training_target/'training-result.json'}")
                     else:raise RuntimeError(f'학습 완료 상태를 확인하지 못했습니다: {target}')
             except Exception as e: self.events.put(f'학습 자료 생성 실패: {e}')
         threading.Thread(target=work,daemon=True).start()
@@ -561,7 +565,7 @@ class Editor(tk.Toplevel):
             state_file=self.training_target/'training-status.json'
             try:
                 status=json.loads(state_file.read_text(encoding='utf-8'))
-                name={'preparing':'학습 자료 준비','training':'추가 학습 중','validating':'모델 검증 중'}.get(status['state'])
+                name={'preparing':'학습 자료 준비','accumulating':'새·수정 자료 확인 중','baseline_validation':'이전 모델 검증 중','training':'새·수정 자료 추가 학습 중','validating':'새 모델 검증 중'}.get(status['state'])
                 if name:
                     self.message.set(f"{name} · {status.get('epoch',0)}/{status.get('epochs',self.training_settings['epochs'])} epoch · {self.training_target}" if status['state']=='training' else f'{name} · {self.training_target}')
             except (OSError,ValueError,KeyError):pass
@@ -576,7 +580,7 @@ class Editor(tk.Toplevel):
             self.message.set('학습 중단 요청 · 현재 처리 단계가 끝나면 중단합니다.')
 
     def configure_training(self):
-        dialog=tk.Toplevel(self);dialog.title('YOLO26s 자동 학습 설정');dialog.geometry('850x390')
+        dialog=tk.Toplevel(self);dialog.title('YOLO26s 자동 학습 설정');dialog.geometry('850x420')
         values={k:tk.StringVar(value=str(self.training_settings[k])) for k in ('validation_dataset','epochs','batch','imgsz','device')}
         for row,(key,label) in enumerate([('validation_dataset','별도 주행의 val 자료 폴더'),('epochs','최대 반복 횟수 (epochs)'),('batch','배치 크기'),('imgsz','학습 입력 크기'),('device','실행 장치 (cpu / 0)')]):
             ttk.Label(dialog,text=label).grid(row=row,column=0,padx=10,pady=8,sticky='w')
@@ -584,19 +588,65 @@ class Editor(tk.Toplevel):
         ttk.Button(dialog,text='선택',command=lambda:values['validation_dataset'].set(filedialog.askdirectory(parent=dialog) or values['validation_dataset'].get())).grid(row=0,column=2)
         confirmed=tk.BooleanVar(value=self.training_settings['separate_drive_confirmed'])
         ttk.Checkbutton(dialog,text='검증 자료는 학습과 다른 주행이며, 정답을 확인했습니다.',variable=confirmed).grid(row=5,column=0,columnspan=3,pady=8)
-        ttk.Label(dialog,text='먼저 다른 영상에서 val 용도로 자료를 생성하세요.\n현재 시험 환경은 CPU 학습용입니다. 0은 CUDA PyTorch 환경을 별도로 준비한 경우 사용합니다.\n새 모델은 별도 저장하며 기존 모델을 교체하거나 차량에 적용하지 않습니다.').grid(row=6,column=0,columnspan=3,pady=8)
+        cumulative=tk.BooleanVar(value=self.training_settings.get('cumulative',True))
+        ttk.Checkbutton(dialog,text='이전 모델에서 새·수정 자료만 이어서 학습 (기본 켜짐)',variable=cumulative).grid(row=6,column=0,columnspan=3)
+        ttk.Label(dialog,text='먼저 다른 영상에서 val 용도로 자료를 생성하세요.\n처음에는 기본 YOLO26s, 이후에는 이전 학습 모델을 이어 사용합니다.\n과거 자료는 보관하되 다시 학습하지 않습니다. 새 모델은 별도 저장합니다.').grid(row=7,column=0,columnspan=3,pady=8)
         def save_settings():
             try:
                 from .training import validate_settings,inspect_dataset
                 settings={k:v.get() for k,v in values.items()}
                 for key in ('epochs','batch','imgsz'):settings[key]=int(settings[key])
                 settings['separate_drive_confirmed']=confirmed.get()
+                settings['cumulative']=cumulative.get()
+                settings['corpus_root']=self.training_settings['corpus_root']
                 validate_settings(settings);inspect_dataset(settings['validation_dataset'],'val')
                 self.training_settings_path.parent.mkdir(parents=True,exist_ok=True)
                 self.training_settings_path.write_text(json.dumps(settings,ensure_ascii=False,indent=2),encoding='utf-8')
                 self.training_settings=settings;dialog.destroy();self.message.set('자동 학습 설정 저장 · train 자료 생성 후 학습이 시작됩니다.')
             except Exception as e:messagebox.showerror('학습 설정 확인',str(e),parent=dialog)
-        ttk.Button(dialog,text='설정 저장',command=save_settings).grid(row=7,column=0,columnspan=3)
+        ttk.Button(dialog,text='설정 저장',command=save_settings).grid(row=8,column=0,columnspan=3)
+
+    def manage_corpus(self):
+        from .corpus import Corpus
+        root=Path(self.training_settings['corpus_root'])
+        library=Corpus(root)
+        try:stats=library.stats()
+        finally:library.close()
+        dialog=tk.Toplevel(self);dialog.title('누적 학습 자료');dialog.geometry('780x260')
+        summary=tk.StringVar(value=f"보관 중: {stats['sources']}개 원본 · {stats['frames']}장 · 등록 이력 {stats['revisions']}회\n{root}")
+        ttk.Label(dialog,textvariable=summary,wraplength=740).pack(padx=12,pady=12)
+        ttk.Label(dialog,text='새·수정 자료만 이전 모델에서 이어 학습합니다. 이전 자료는 재학습하지 않고 보관합니다.\n같은 원본·프레임은 중복 추가하지 않으며 최신 수정을 사용합니다.\n이전 버전 자료는 아래 버튼으로 등록하세요.').pack(padx=12,pady=8)
+        def add():
+            if self.busy:messagebox.showinfo('작업 중','현재 작업이 끝난 뒤 추가하세요.',parent=dialog);return
+            path=filedialog.askdirectory(parent=dialog,title='기존 train 자료 폴더 선택')
+            if not path:return
+            try:
+                from .training import inspect_dataset,validate_settings
+                validate_settings(self.training_settings)
+                val=inspect_dataset(self.training_settings['validation_dataset'],'val')
+                train=inspect_dataset(path,'train',allow_empty_labels=True)
+                library=Corpus(root)
+                adopted=False
+                try:
+                    was_empty=library.stats()['frames']==0 and library.latest_model() is None
+                    result=library.merge(train,val)
+                    prior_result=Path(path)/'training/training-result.json'
+                    prior_manifest=Path(path)/'training/manifest.json'
+                    if was_empty and prior_result.is_file() and prior_manifest.is_file():
+                        previous=json.loads(prior_result.read_text(encoding='utf-8'))
+                        manifest=json.loads(prior_manifest.read_text(encoding='utf-8'))
+                        actual={(sha256(image),sha256(label)) for image,label in train['pairs']}
+                        trained={(row['image_sha256'],row['label_sha256']) for row in manifest['data']['train']['files']}
+                        model=Path(previous['model'])
+                        if not model.is_file():model=Path(path)/'training/fit/weights/best.pt'
+                        if actual==trained and model.is_file() and sha256(model)==previous['sha256']:
+                            previous['model']=str(model.resolve())
+                            library.record_result(Path(path)/'training',previous,library.snapshot(pending_only=True))
+                            adopted=True
+                finally:library.close()
+                summary.set(f"등록 완료: {result['sources']}개 원본 · {result['frames']}장\n{'기존 모델과 학습 이력까지 복원했습니다.' if adopted else '학습 이력이 없는 새·수정 자료는 다음 추가 학습에 사용합니다.'}\n이번 등록: {result['changes']}\n{root}")
+            except Exception as e:messagebox.showerror('누적 등록 실패',str(e),parent=dialog)
+        ttk.Button(dialog,text='기존 train 자료 추가',command=add).pack(pady=8)
 
     def close(self):
         if self.busy:

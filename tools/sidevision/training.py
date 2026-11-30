@@ -12,14 +12,14 @@ class TrainingCancelled(Exception):
     pass
 
 
-def inspect_dataset(directory, expected_split):
+def inspect_dataset(directory, expected_split, allow_empty_labels=False):
     directory = Path(directory).resolve(strict=True)
     status = json.loads((directory / 'export-status.json').read_text(encoding='utf-8'))
     if status.get('state') != 'complete' or status.get('split') != expected_split:
         raise ValueError(f'{expected_split} 용도로 생성 완료된 학습 자료 폴더를 선택하세요.')
     doc = json.loads((directory / 'annotations.json').read_text(encoding='utf-8'))
     frames = validate_annotations(doc)
-    if not any(frame['boxes'] for frame in frames):
+    if not allow_empty_labels and not any(frame['boxes'] for frame in frames):
         raise ValueError('물체 정답이 하나도 없는 자료만으로는 학습/검증할 수 없습니다. 정상 물체 장면도 포함하세요.')
     mapping = json.loads((directory / 'classes.json').read_text(encoding='utf-8'))
     if mapping != {'names': list(CLASSES.values()), 'original_coco_ids': list(CLASSES)}:
@@ -59,7 +59,8 @@ def validate_settings(config):
 
 def train_model(config):
     validate_settings(config)
-    train = inspect_dataset(config['train_dataset'], 'train')
+    cumulative = config.get('cumulative', True)
+    train = inspect_dataset(config['train_dataset'], 'train', allow_empty_labels=cumulative)
     val = inspect_dataset(config['validation_dataset'], 'val')
     check_separation(train, val)
     base_model = Path(config['model']).resolve(strict=True)
@@ -77,19 +78,44 @@ def train_model(config):
         if (output/'cancel.request').exists():
             raise TrainingCancelled('사용자 요청으로 학습을 중단했습니다.')
     state('preparing')
+    lease=None
     try:
-        manifest = {'config': config, 'base_model_sha256': sha256(base_model), 'data': {}}
+        corpus_summary = None
+        previous=None
+        corpus_root = Path(config.get('corpus_root',Path(__file__).resolve().parents[2]/'sidevision-data/training-library'))
+        if cumulative:
+            from .corpus import Corpus, TrainingLease
+            lease=TrainingLease(corpus_root)
+            state('accumulating')
+            cancelled()
+            library=Corpus(corpus_root)
+            try:
+                corpus_summary=library.merge(train,val)
+                previous=library.latest_model()
+                train=library.snapshot(pending_only=True)
+            finally:library.close()
+            if not train['pairs']:
+                result={'state':'unchanged','model':previous['model'] if previous else None,'corpus':corpus_summary,
+                        'note':'새로 추가되거나 정답이 바뀐 프레임이 없어 학습을 건너뛰었습니다.'}
+                (output/'training-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+                state('unchanged',model=result['model'],corpus=corpus_summary,note=result['note'])
+                return result
+            if previous:base_model=Path(previous['model'])
+            check_separation(train,val)
+        manifest = {'config': config, 'starting_model':str(base_model), 'base_model_sha256': sha256(base_model), 'data': {}, 'corpus':corpus_summary}
         for split, dataset in [('train', train), ('val', val)]:
             cancelled()
             image_dir, label_dir = output/'data/images'/split, output/'data/labels'/split
             image_dir.mkdir(parents=True); label_dir.mkdir(parents=True)
             entries = []
-            for image, label in dataset['pairs']:
+            for position,(image, label) in enumerate(dataset['pairs']):
                 cancelled()
-                shutil.copyfile(image, image_dir/image.name)
-                shutil.copyfile(label, label_dir/label.name)
-                entries.append({'image':image.name,'image_sha256':sha256(image_dir/image.name),
-                                'label_sha256':sha256(label_dir/label.name)})
+                stem=dataset['names'][position] if 'names' in dataset else image.stem
+                destination_image=image_dir/(stem+'.png');destination_label=label_dir/(stem+'.txt')
+                shutil.copyfile(image, destination_image)
+                shutil.copyfile(label, destination_label)
+                entries.append({'image':destination_image.name,'image_sha256':sha256(destination_image),
+                                'label_sha256':sha256(destination_label)})
             manifest['data'][split] = {'source_hashes': sorted(dataset['source_hashes']), 'files': entries,
                 'annotation_origins': sorted({f.get('annotation_origin','legacy_reviewed') for f in dataset['document']['frames']})}
         (output/'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -100,6 +126,15 @@ def train_model(config):
         from .runtime import configure_runtime
         configure_runtime()
         from ultralytics import YOLO
+        previous_metrics=None
+        if previous:
+            state('baseline_validation',model=str(base_model))
+            baseline=YOLO(str(base_model))
+            baseline.add_callback('on_val_batch_start',lambda _:cancelled())
+            measured=baseline.val(data=str(data_file),split='val',imgsz=config['imgsz'],batch=config['batch'],
+                device=str(config['device']),workers=0,plots=False,project=str(output),name='previous-validation',rect=False,half=False)
+            previous_metrics={str(k):float(v) for k,v in measured.results_dict.items()}
+            del baseline
         model = YOLO(str(base_model))
         def batch_callback(trainer):
             cancelled()
@@ -127,13 +162,24 @@ def train_model(config):
             rect=False, half=False)
         cancelled()
         result = {'model':str(best),'sha256':sha256(best), 'base_model':str(base_model),
+                  'corpus':corpus_summary, 'training_frames':len(train['pairs']),
+                  'training_mode':'incremental_new_or_changed' if cumulative else 'current_export_from_base',
+                  'previous_metrics':previous_metrics,
                   'metrics':{str(k):float(v) for k,v in metrics.results_dict.items()},
                   'validation_is_independent_final_test':False, 'deployed':False,
                   'note':'검증 세트 성적이며 기존 모델 대비 개선을 보증하지 않습니다. 별도 최종 시험으로 비교하세요.'}
+        result['metric_changes']={k:result['metrics'][k]-v for k,v in (previous_metrics or {}).items() if k in result['metrics']}
+        result['validation_regressed']=result['metric_changes'].get('metrics/mAP50-95(B)',0)<0
         (output/'training-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+        if cumulative:
+            library=Corpus(corpus_root)
+            try:library.record_result(output,result,train)
+            finally:library.close()
         state('complete', **result)
         return result
     except TrainingCancelled as exc:
         state('cancelled', error=str(exc)); return {'cancelled':True}
     except BaseException as exc:
         state('failed', error=str(exc)); raise
+    finally:
+        if lease:lease.close()
