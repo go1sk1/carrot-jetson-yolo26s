@@ -58,6 +58,7 @@ def analyze(args):
     ff_log = None
     stream = None
     started = time.perf_counter()
+    last_preview = 0.
     try:
         model = YOLO(args.model)
         weight_path = Path(getattr(model, 'ckpt_path', '') or args.model)
@@ -70,6 +71,7 @@ def analyze(args):
                 'timing_scope': 'host wall time: detector + output CPU transfer + tracker; excludes preview encoding',
                 'timestamp_scope': 'CFR frame index / FPS; not sensor timestamps; VFR input must be normalized',
                 'control_enabled': False, 'accuracy_measured': False}
+        meta['live_preview'] = bool(getattr(args, 'live_preview', False))
         stream = (out / 'detections.jsonl').open('w', encoding='utf-8')
         stream.write(json.dumps(meta, ensure_ascii=False) + '\n')
         tracker = Tracker(max_gap_s=max(.5, 2 * args.stride / fps))
@@ -132,6 +134,12 @@ def analyze(args):
             stream.write(json.dumps(record, ensure_ascii=False) + '\n')
             stream.flush()
             writer.stdin.write(frame.tobytes())
+            if meta['live_preview']:
+                last_preview_frame = frame
+            if meta['live_preview'] and time.perf_counter() - last_preview >= .2:
+                from .preview import emit_preview
+                emit_preview(frame, record)
+                last_preview = time.perf_counter()
             if len(records) % 30 == 0 or len(records) == 1:
                 print(f'{len(records)} frames | source {frame_index/fps:.2f}s | {len(detections)} objects', flush=True)
                 status('running', frames=len(records))
@@ -139,6 +147,9 @@ def analyze(args):
                 break
         if not records:
             raise ValueError('해독된 프레임이 없습니다.')
+        if meta['live_preview']:
+            from .preview import emit_preview
+            emit_preview(last_preview_frame, records[-1])
         writer.stdin.close()
         if writer.wait(timeout=120) != 0:
             raise RuntimeError('미리보기 영상 인코딩 실패. encoder.log 확인')
