@@ -4,6 +4,9 @@ import json
 import queue
 import threading
 import time
+import subprocess
+import sys
+import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -49,6 +52,15 @@ class Editor(tk.Toplevel):
         self.candidate_focus = None
         self.dismissed_candidates = set()
         self.candidate_window = None
+        self.training_target = None
+        self.training_cancel_requested = False
+        self.training_settings_path = Path(__file__).resolve().parents[2]/'sidevision-data/config/training-settings.json'
+        self.training_settings = {'validation_dataset':'','epochs':20,'batch':4,'imgsz':640,'device':'cpu',
+                                  'separate_drive_confirmed':False}
+        if self.training_settings_path.is_file():
+            try:
+                self.training_settings.update(json.loads(self.training_settings_path.read_text(encoding='utf-8')))
+            except (ValueError,OSError): pass
         self.include_low_candidates = tk.BooleanVar(value=False)
         self.events = queue.Queue()
         self.title('Sidevision · 정답 편집 / 학습 자료')
@@ -66,7 +78,7 @@ class Editor(tk.Toplevel):
         self.slider = ttk.Scale(left, from_=0, to=len(self.frames)-1, command=self.seek_slider)
         self.slider.pack(fill='x')
         nav = ttk.Frame(left); nav.pack()
-        for label, command in [('이전', lambda: self.show(self.index-1)), ('재생 / 정지', self.toggle_play), ('다음', lambda: self.show(self.index+1)), ('이 장면 편집', self.edit)]:
+        for label, command in [('이전', lambda: self.show(self.index-1)), ('재생 / 정지', self.toggle_play), ('다음', lambda: self.show(self.index+1))]:
             ttk.Button(nav, text=label, command=command).pack(side='left', padx=3)
         ttk.Button(nav, text='수정 후보 추천', command=self.open_candidates).pack(side='left', padx=3)
         ttk.Button(nav, text='다음 수정 후보', command=self.next_candidate).pack(side='left', padx=3)
@@ -94,7 +106,13 @@ class Editor(tk.Toplevel):
         self.saved = ttk.Combobox(right, state='readonly'); self.saved.pack(fill='x', pady=8)
         self.saved.bind('<<ComboboxSelected>>', self.jump_saved)
         ttk.Button(right, text='현재 장면 제외', command=self.remove_frame).pack(fill='x')
-        ttk.Label(right, text='편집하려면 이 장면 편집을 누르세요.\n영상 위 드래그로 상자를 추가합니다.\n종류·좌표는 적용 버튼으로 확정합니다.').pack(anchor='w', pady=8)
+        ttk.Label(right, text='인식된 객체 목록이 바로 표시됩니다.\n목록 선택 후 수정·삭제할 수 있습니다.\n영상 위 드래그로 상자를 추가합니다.\n종류·좌표는 적용 버튼으로 확정합니다.').pack(anchor='w', pady=8)
+        training_bar = ttk.Frame(self); training_bar.pack(fill='x',padx=10,pady=3)
+        self.auto_train = tk.BooleanVar(value=True)
+        ttk.Checkbutton(training_bar,text='train 자료 생성 후 YOLO26s 자동 학습',variable=self.auto_train).pack(side='left')
+        ttk.Button(training_bar,text='자동 학습 설정',command=self.configure_training).pack(side='left',padx=8)
+        ttk.Button(training_bar,text='학습 중단',command=self.cancel_training).pack(side='left')
+        ttk.Label(training_bar,text='val/test 자료 생성 시 학습하지 않습니다.').pack(side='left',padx=8)
         toolbar = ttk.Frame(self); toolbar.pack(fill='x', padx=10)
         ttk.Button(toolbar, text='편집 저장', command=self.save).pack(side='left', padx=3)
         ttk.Button(toolbar, text='편집 불러오기', command=self.load).pack(side='left', padx=3)
@@ -141,6 +159,10 @@ class Editor(tk.Toplevel):
 
     def active(self):
         return self.annotations.get(self.frame()['index'])
+
+    def current_boxes(self):
+        annotation=self.active()
+        return annotation['boxes'] if annotation is not None else model_annotation(self.frame())['boxes']
 
     def seek_slider(self, value):
         index = round(float(value))
@@ -196,7 +218,7 @@ class Editor(tk.Toplevel):
     def refresh(self):
         a = self.active()
         self.boxes.delete(0, 'end')
-        for i,b in enumerate(a['boxes'] if a else []):
+        for i,b in enumerate(self.current_boxes()):
             self.boxes.insert('end', f"{i+1}. {LABELS[list(CLASSES).index(b['class_id'])]} · {', '.join(f'{v:.1f}' for v in b['box'])}")
         self.reviewed.set(is_included(a, self.include_untouched.get()))
         self.note.set(a.get('note','') if a else '')
@@ -207,7 +229,7 @@ class Editor(tk.Toplevel):
         untouched = len(self.frames)-len(self.annotations)
         if self.include_untouched.get(): total += untouched
         self.policy_text.set(f'학습 포함 {total}/{len(self.frames)}장 · 미수정은 모델 초안')
-        if self.selected is not None and a and self.selected < len(a['boxes']):
+        if self.selected is not None and self.selected < len(self.current_boxes()):
             self.boxes.selection_set(self.selected)
             self.select_box()
         else:
@@ -224,7 +246,7 @@ class Editor(tk.Toplevel):
         self.photo = self.ImageTk.PhotoImage(self.picture.resize((dw,dh)))
         self.canvas.delete('all'); self.canvas.create_image(x,y,image=self.photo,anchor='nw')
         a = self.active()
-        for i,b in enumerate(a['boxes'] if a else self.frame()['detections']):
+        for i,b in enumerate(self.current_boxes()):
             x1,y1,x2,y2 = b['box']; color = '#fbbf24' if i==self.selected else '#a78bfa' if a else '#5eead4'
             if self.candidate_focus and iou(b['box'], self.candidate_focus['box']) > .95:
                 color = '#ff8c42'
@@ -233,9 +255,10 @@ class Editor(tk.Toplevel):
 
     def select_box(self, event=None):
         selection = self.boxes.curselection()
-        if not selection or not self.active(): return
+        if not selection: return
+        self.playing = False
         self.selected = selection[0]
-        b = self.active()['boxes'][self.selected]
+        b = self.current_boxes()[self.selected]
         self.kind.current(list(CLASSES).index(b['class_id']))
         for v, number in zip(self.coords,b['box']): v.set(str(number))
         self.render()
@@ -249,17 +272,18 @@ class Editor(tk.Toplevel):
         self.autosave()
 
     def apply_box(self):
-        if self.selected is None or not self.active(): return
+        if self.selected is None: return
         try:
             box = [float(v.get()) for v in self.coords]
-            a = copy.deepcopy(self.active()); a['reviewed'] = True
+            a = copy.deepcopy(self.active() or model_annotation(self.frame())); a['reviewed'] = True
             a['boxes'][self.selected] = {'class_id':list(CLASSES)[self.kind.current()], 'box':box}
             validate_annotations({'schema':'sidevision-annotations-v1','frames':[a]})
-            self.active()['boxes'] = a['boxes']; self.changed()
+            self.annotations[self.frame()['index']] = a; self.changed()
         except (ValueError, IndexError) as e: self.message.set(str(e))
 
     def delete_box(self):
-        if self.selected is None or not self.active(): return
+        if self.selected is None: return
+        if self.active() is None:self.annotations[self.frame()['index']]=model_annotation(self.frame())
         self.active()['boxes'].pop(self.selected); self.selected = None; self.changed()
 
     def point(self,event):
@@ -267,8 +291,6 @@ class Editor(tk.Toplevel):
         return max(0,min(f['width'],(event.x-x)/sx)),max(0,min(f['height'],(event.y-y)/sy))
 
     def press(self,event):
-        if not self.active():
-            self.message.set('먼저 이 장면 편집을 누르세요.'); return
         self.playing = False; self.drag = self.point(event)
 
     def motion(self,event):
@@ -282,6 +304,9 @@ class Editor(tk.Toplevel):
         box = [min(start[0],end[0]),min(start[1],end[1]),max(start[0],end[0]),max(start[1],end[1])]
         self.canvas.delete('drag')
         if min(box[2]-box[0],box[3]-box[1]) < 2: return
+        if self.mode.current()==1 and self.selected is None:
+            self.message.set('목록에서 수정할 상자를 먼저 선택하세요.'); return
+        if self.active() is None:self.annotations[self.frame()['index']]=model_annotation(self.frame())
         b = {'class_id':list(CLASSES)[self.kind.current()], 'box':box}
         if self.mode.current()==1:
             if self.selected is None: self.message.set('목록에서 수정할 상자를 먼저 선택하세요.'); return
@@ -307,6 +332,8 @@ class Editor(tk.Toplevel):
 
     def note_changed(self,*args):
         a = self.active()
+        if a is None and self.note.get():
+            a=model_annotation(self.frame());self.annotations[self.frame()['index']]=a
         if a and a.get('note','') != self.note.get():
             a['note'] = self.note.get(); self.dirty = True
             if self.autosave_job: self.after_cancel(self.autosave_job)
@@ -478,6 +505,19 @@ class Editor(tk.Toplevel):
         try: validate_annotations(doc)
         except ValueError as e: self.message.set(str(e)); return
         if not Path(self.source.get()).exists(): self.message.set('분석에 사용한 원본 파일/폴더를 선택하세요.'); return
+        train_config = None
+        if self.auto_train.get() and self.split.get()=='train':
+            try:
+                from .training import validate_settings, inspect_dataset
+                train_config=copy.deepcopy(self.training_settings)
+                validate_settings(train_config)
+                val=inspect_dataset(train_config['validation_dataset'],'val')
+                if {i['sha256'] for i in doc['inputs']} & val['source_hashes']:
+                    raise ValueError('같은 원본을 학습과 검증에 사용할 수 없습니다. 별도 주행의 val 자료를 선택하세요.')
+                train_config['model']=str(Path(__file__).resolve().parents[2]/'yolo26s.pt')
+                if not Path(train_config['model']).is_file(): raise ValueError('기본 yolo26s.pt 파일이 없습니다. 기본 모델로 분석을 먼저 실행하세요.')
+            except Exception as e:
+                self.message.set(f'자동 학습 설정 필요: {e}');self.configure_training();return
         parent=filedialog.askdirectory(parent=self,title='학습 자료를 저장할 상위 폴더 (안에 새 폴더 생성)')
         if not parent: return
         self.save()
@@ -486,19 +526,77 @@ class Editor(tk.Toplevel):
         annotation.write_text(json.dumps(doc,ensure_ascii=False,indent=2),encoding='utf-8')
         target=Path(parent)/f'sidevision-dataset-{stamp}'
         source,split=self.source.get(),self.split.get()
+        self.training_cancel_requested=False
+        self.training_target=target/'training' if train_config is not None else None
         self.busy=True; self.message.set('원본 확인 및 학습 자료 생성 중… 편집은 계속할 수 있습니다.')
         def work():
             try:
                 export_dataset(annotation,source,target,split)
-                self.events.put(f'학습 자료 완료: {target}')
+                if train_config is None:
+                    self.events.put(f'학습 자료 완료: {target}')
+                elif self.training_cancel_requested:
+                    self.events.put(f'학습 시작 취소 · 생성된 자료는 보존: {target}')
+                else:
+                    train_config.update(train_dataset=str(target),output=str(self.training_target))
+                    job=target/'training-job.json'
+                    job.write_text(json.dumps(train_config,ensure_ascii=False,indent=2),encoding='utf-8')
+                    with (target/'training.log').open('w',encoding='utf-8') as log:
+                        process=subprocess.Popen([sys.executable,'-B','-m','tools.sidevision','train',str(job)],
+                            cwd=Path(__file__).resolve().parents[2],stdout=log,stderr=subprocess.STDOUT,
+                            env={**os.environ,'PYTHONUTF8':'1','PYTHONUNBUFFERED':'1','PYTHONDONTWRITEBYTECODE':'1'})
+                        code=process.wait()
+                    state_file=self.training_target/'training-status.json'
+                    state=json.loads(state_file.read_text(encoding='utf-8')) if state_file.exists() else {}
+                    if code!=0: raise RuntimeError(f"{state.get('error','학습 실행 실패')} · 로그: {target/'training.log'}")
+                    if state.get('state')=='cancelled':self.events.put(f'학습 중단 · 부분 결과 보존: {self.training_target}')
+                    elif state.get('state')=='complete':self.events.put(f"학습 완료 · 새 모델: {state['model']} · 평가: {self.training_target/'training-result.json'}")
+                    else:raise RuntimeError(f'학습 완료 상태를 확인하지 못했습니다: {target}')
             except Exception as e: self.events.put(f'학습 자료 생성 실패: {e}')
         threading.Thread(target=work,daemon=True).start()
 
     def poll(self):
+        if self.busy and self.training_target is not None:
+            if self.training_target.is_dir() and self.training_cancel_requested and not (self.training_target/'cancel.request').exists():
+                (self.training_target/'cancel.request').touch(exist_ok=True)
+            state_file=self.training_target/'training-status.json'
+            try:
+                status=json.loads(state_file.read_text(encoding='utf-8'))
+                name={'preparing':'학습 자료 준비','training':'추가 학습 중','validating':'모델 검증 중'}.get(status['state'])
+                if name:
+                    self.message.set(f"{name} · {status.get('epoch',0)}/{status.get('epochs',self.training_settings['epochs'])} epoch · {self.training_target}" if status['state']=='training' else f'{name} · {self.training_target}')
+            except (OSError,ValueError,KeyError):pass
         try:
             self.message.set(self.events.get_nowait()); self.busy=False
         except queue.Empty: pass
         self.poll_job=self.after(100,self.poll)
+
+    def cancel_training(self):
+        if self.busy and self.training_target is not None:
+            self.training_cancel_requested=True
+            self.message.set('학습 중단 요청 · 현재 처리 단계가 끝나면 중단합니다.')
+
+    def configure_training(self):
+        dialog=tk.Toplevel(self);dialog.title('YOLO26s 자동 학습 설정');dialog.geometry('850x390')
+        values={k:tk.StringVar(value=str(self.training_settings[k])) for k in ('validation_dataset','epochs','batch','imgsz','device')}
+        for row,(key,label) in enumerate([('validation_dataset','별도 주행의 val 자료 폴더'),('epochs','최대 반복 횟수 (epochs)'),('batch','배치 크기'),('imgsz','학습 입력 크기'),('device','실행 장치 (cpu / 0)')]):
+            ttk.Label(dialog,text=label).grid(row=row,column=0,padx=10,pady=8,sticky='w')
+            ttk.Entry(dialog,textvariable=values[key],width=65).grid(row=row,column=1,sticky='ew')
+        ttk.Button(dialog,text='선택',command=lambda:values['validation_dataset'].set(filedialog.askdirectory(parent=dialog) or values['validation_dataset'].get())).grid(row=0,column=2)
+        confirmed=tk.BooleanVar(value=self.training_settings['separate_drive_confirmed'])
+        ttk.Checkbutton(dialog,text='검증 자료는 학습과 다른 주행이며, 정답을 확인했습니다.',variable=confirmed).grid(row=5,column=0,columnspan=3,pady=8)
+        ttk.Label(dialog,text='먼저 다른 영상에서 val 용도로 자료를 생성하세요.\n현재 시험 환경은 CPU 학습용입니다. 0은 CUDA PyTorch 환경을 별도로 준비한 경우 사용합니다.\n새 모델은 별도 저장하며 기존 모델을 교체하거나 차량에 적용하지 않습니다.').grid(row=6,column=0,columnspan=3,pady=8)
+        def save_settings():
+            try:
+                from .training import validate_settings,inspect_dataset
+                settings={k:v.get() for k,v in values.items()}
+                for key in ('epochs','batch','imgsz'):settings[key]=int(settings[key])
+                settings['separate_drive_confirmed']=confirmed.get()
+                validate_settings(settings);inspect_dataset(settings['validation_dataset'],'val')
+                self.training_settings_path.parent.mkdir(parents=True,exist_ok=True)
+                self.training_settings_path.write_text(json.dumps(settings,ensure_ascii=False,indent=2),encoding='utf-8')
+                self.training_settings=settings;dialog.destroy();self.message.set('자동 학습 설정 저장 · train 자료 생성 후 학습이 시작됩니다.')
+            except Exception as e:messagebox.showerror('학습 설정 확인',str(e),parent=dialog)
+        ttk.Button(dialog,text='설정 저장',command=save_settings).grid(row=7,column=0,columnspan=3)
 
     def close(self):
         if self.busy:

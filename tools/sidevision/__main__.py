@@ -34,6 +34,8 @@ def main():
     dataset.add_argument('--source', type=Path, required=True)
     dataset.add_argument('--output', type=Path, required=True)
     dataset.add_argument('--split', choices=['train', 'val', 'test'], default='train')
+    training = sub.add_parser('train', help='학습 작업 JSON으로 YOLO26s 추가 학습')
+    training.add_argument('config', type=Path)
     export = sub.add_parser('export', help='실제 Jetson에서 TensorRT FP16 엔진 생성')
     export.add_argument('--model', default='yolo26s.pt')
     export.add_argument('--imgsz', type=int, default=640)
@@ -51,6 +53,9 @@ def main():
     elif args.command == 'export-dataset':
         from .dataset import export_dataset
         print(export_dataset(args.annotations, args.source, args.output, args.split))
+    elif args.command == 'train':
+        from .training import train_model
+        print(json.dumps(train_model(json.loads(args.config.read_text(encoding='utf-8'))), ensure_ascii=False))
     elif args.command == 'analyze':
         if args.stride < 1 or args.max_frames < 0 or args.imgsz < 32 or not 0 < args.conf < 1 or not math.isfinite(args.fps) or args.fps < 0:
             p.error('stride>=1, max-frames>=0, imgsz>=32, 0<conf<1, fps>=0 필요')

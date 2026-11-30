@@ -49,6 +49,7 @@ def launch():
     ttk.Button(form, text='영상 선택', command=lambda: source.set(filedialog.askopenfilename() or source.get())).grid(row=0,column=2)
     ttk.Button(form, text='이미지 폴더', command=lambda: source.set(filedialog.askdirectory() or source.get())).grid(row=1,column=2)
     field(1, '모델 (.pt / .engine)', model)
+    ttk.Button(form,text='모델 선택',command=lambda:model.set(filedialog.askopenfilename(filetypes=[('모델','*.pt *.engine')]) or model.get())).grid(row=2,column=2)
     field(2, '실행 장치 (cpu / 0)', device)
     field(3, '프레임 간격 (1=전체)', stride)
     field(4, '분석 프레임 제한 (0=전체)', limit)

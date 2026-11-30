@@ -121,7 +121,7 @@ def export_dataset(annotations, source, output, split='train'):
             'YOLO 정답: 0 person, 1 bicycle, 2 car, 3 motorcycle, 4 bus, 5 truck\n'
             '한 원본의 모든 장면은 같은 분할에 유지하세요. 같은 주행의 다른 파일도 같은 분할에 묶으세요.\n'
             '이 자료는 하나의 분할입니다. 다른 주행으로 train/val/test를 구성한 뒤 학습하세요.\n'
-            '6종 모델 학습 후 기존 COCO 필터 대신 --classes 0,1,2,3,4,5로 분석하세요.\n', encoding='utf-8')
+            'Sidevision은 6종 모델의 이름을 기준으로 COCO 번호를 자동 변환합니다. 기본 분석 필터를 그대로 사용하세요.\n', encoding='utf-8')
         state.write_text(json.dumps({'state': 'complete', 'frames': len(frames), 'split': split}), encoding='utf-8')
         return output
     except BaseException as exc:

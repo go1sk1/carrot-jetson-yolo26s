@@ -1,0 +1,139 @@
+"""Reproducible, opt-in fine tuning after dataset export; never deploys a model."""
+import json
+import shutil
+import time
+from pathlib import Path
+
+from .core import sha256
+from .dataset import CLASSES, validate_annotations, yolo_labels
+
+
+class TrainingCancelled(Exception):
+    pass
+
+
+def inspect_dataset(directory, expected_split):
+    directory = Path(directory).resolve(strict=True)
+    status = json.loads((directory / 'export-status.json').read_text(encoding='utf-8'))
+    if status.get('state') != 'complete' or status.get('split') != expected_split:
+        raise ValueError(f'{expected_split} 용도로 생성 완료된 학습 자료 폴더를 선택하세요.')
+    doc = json.loads((directory / 'annotations.json').read_text(encoding='utf-8'))
+    frames = validate_annotations(doc)
+    if not any(frame['boxes'] for frame in frames):
+        raise ValueError('물체 정답이 하나도 없는 자료만으로는 학습/검증할 수 없습니다. 정상 물체 장면도 포함하세요.')
+    mapping = json.loads((directory / 'classes.json').read_text(encoding='utf-8'))
+    if mapping != {'names': list(CLASSES.values()), 'original_coco_ids': list(CLASSES)}:
+        raise ValueError('학습 자료의 6종 종류 매핑이 다릅니다.')
+    if status.get('frames') != len(frames):
+        raise ValueError('학습 자료의 프레임 수가 일치하지 않습니다.')
+    pairs = []
+    for frame in frames:
+        name = f"{doc['source_identity'][:16]}_{frame['index']:08d}"
+        image, label = directory/'images'/expected_split/(name+'.png'), directory/'labels'/expected_split/(name+'.txt')
+        if not image.is_file() or not label.is_file() or label.read_text(encoding='utf-8') != yolo_labels(frame):
+            raise ValueError(f'원본 정답 JSON과 이미지/라벨 파일이 일치하지 않습니다: {name}')
+        pairs.append((image, label))
+    return {'directory': directory, 'document': doc, 'pairs': pairs,
+            'source_hashes': {item['sha256'] for item in doc['inputs']}}
+
+
+def check_separation(train, val):
+    if train['source_hashes'] & val['source_hashes']:
+        raise ValueError('학습과 검증에 같은 원본이 들어 있습니다. 별도 주행 자료를 선택하세요.')
+    training_images = {sha256(image) for image, _ in train['pairs']}
+    if any(sha256(image) in training_images for image, _ in val['pairs']):
+        raise ValueError('학습과 검증에 동일 이미지가 들어 있습니다.')
+
+
+def validate_settings(config):
+    for key in ('epochs', 'imgsz', 'batch'):
+        if type(config.get(key)) is not int or config[key] < 1:
+            raise ValueError(f'{key}는 양의 정수여야 합니다.')
+    if config['imgsz'] < 64 or config['imgsz'] % 32:
+        raise ValueError('학습 해상도는 64 이상, 32의 배수여야 합니다.')
+    if str(config.get('device')) not in ('cpu', '0'):
+        raise ValueError('실행 장치는 cpu 또는 0을 지정하세요.')
+    if config.get('separate_drive_confirmed') is not True:
+        raise ValueError('검증 자료가 별도 주행이며 정답을 확인했는지 설정에서 체크하세요.')
+
+
+def train_model(config):
+    validate_settings(config)
+    train = inspect_dataset(config['train_dataset'], 'train')
+    val = inspect_dataset(config['validation_dataset'], 'val')
+    check_separation(train, val)
+    base_model = Path(config['model']).resolve(strict=True)
+    output = Path(config['output']).resolve()
+    if output.exists():
+        raise FileExistsError('기존 학습 결과는 덮어쓰지 않습니다. 새 출력 폴더를 지정하세요.')
+    output.mkdir(parents=True)
+    state_path = output/'training-status.json'
+    def state(name, **extra):
+        payload = {'state': name, 'updated': time.time(), **extra}
+        temporary = output/'training-status.json.pending'
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        temporary.replace(state_path)
+    def cancelled():
+        if (output/'cancel.request').exists():
+            raise TrainingCancelled('사용자 요청으로 학습을 중단했습니다.')
+    state('preparing')
+    try:
+        manifest = {'config': config, 'base_model_sha256': sha256(base_model), 'data': {}}
+        for split, dataset in [('train', train), ('val', val)]:
+            cancelled()
+            image_dir, label_dir = output/'data/images'/split, output/'data/labels'/split
+            image_dir.mkdir(parents=True); label_dir.mkdir(parents=True)
+            entries = []
+            for image, label in dataset['pairs']:
+                cancelled()
+                shutil.copyfile(image, image_dir/image.name)
+                shutil.copyfile(label, label_dir/label.name)
+                entries.append({'image':image.name,'image_sha256':sha256(image_dir/image.name),
+                                'label_sha256':sha256(label_dir/label.name)})
+            manifest['data'][split] = {'source_hashes': sorted(dataset['source_hashes']), 'files': entries,
+                'annotation_origins': sorted({f.get('annotation_origin','legacy_reviewed') for f in dataset['document']['frames']})}
+        (output/'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        import yaml
+        data_file = output/'dataset.yaml'
+        data_file.write_text(yaml.safe_dump({'path':str(output/'data'), 'train':'images/train','val':'images/val',
+            'names':dict(enumerate(CLASSES.values()))}, allow_unicode=True), encoding='utf-8')
+        from .runtime import configure_runtime
+        configure_runtime()
+        from ultralytics import YOLO
+        model = YOLO(str(base_model))
+        def batch_callback(trainer):
+            cancelled()
+        def epoch_callback(trainer):
+            cancelled()
+            state('training', epoch=trainer.epoch+1, epochs=config['epochs'])
+        model.add_callback('on_train_batch_start', batch_callback)
+        model.add_callback('on_val_batch_start', batch_callback)
+        model.add_callback('on_fit_epoch_end', epoch_callback)
+        state('training', epoch=0, epochs=config['epochs'])
+        model.train(data=str(data_file), epochs=config['epochs'], imgsz=config['imgsz'], batch=config['batch'],
+                    device=str(config['device']), workers=0, amp=False, cache=False,
+                    project=str(output), name='fit', exist_ok=False, optimizer='AdamW',
+                    seed=0, deterministic=True, patience=5, plots=False, save=True,
+                    close_mosaic=0, mosaic=0.0, mixup=0.0, resume=False)
+        cancelled()
+        best = Path(model.trainer.best)
+        if not best.is_file():
+            raise RuntimeError('학습이 끝났지만 best.pt가 없습니다.')
+        state('validating', model=str(best))
+        candidate = YOLO(str(best))
+        candidate.add_callback('on_val_batch_start', batch_callback)
+        metrics = candidate.val(data=str(data_file), split='val', imgsz=config['imgsz'], batch=config['batch'],
+            device=str(config['device']), workers=0, plots=False, project=str(output), name='validation',
+            rect=False, half=False)
+        cancelled()
+        result = {'model':str(best),'sha256':sha256(best), 'base_model':str(base_model),
+                  'metrics':{str(k):float(v) for k,v in metrics.results_dict.items()},
+                  'validation_is_independent_final_test':False, 'deployed':False,
+                  'note':'검증 세트 성적이며 기존 모델 대비 개선을 보증하지 않습니다. 별도 최종 시험으로 비교하세요.'}
+        (output/'training-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+        state('complete', **result)
+        return result
+    except TrainingCancelled as exc:
+        state('cancelled', error=str(exc)); return {'cancelled':True}
+    except BaseException as exc:
+        state('failed', error=str(exc)); raise

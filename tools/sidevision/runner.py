@@ -10,6 +10,15 @@ from .core import Tracker, sha256, timing_summary
 IMAGE_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
 
 
+def canonical_class_map(names):
+    from .dataset import CLASSES
+    names = dict(enumerate(names)) if isinstance(names, list) else names
+    inverse = {name: key for key, name in CLASSES.items()}
+    if len(names)==6 and set(names.values())==set(inverse):
+        return {int(key):inverse[name] for key,name in names.items()}
+    return {int(key):int(key) for key in names}
+
+
 def analyze(args):
     from .runtime import configure_runtime
     configure_runtime()
@@ -61,11 +70,16 @@ def analyze(args):
     last_preview = 0.
     try:
         model = YOLO(args.model)
+        class_map = canonical_class_map(model.names)
+        prediction_classes = [native for native,canonical in class_map.items() if canonical in classes]
+        if not prediction_classes:
+            raise ValueError('선택한 모델에 요청한 물체 종류가 없습니다.')
         weight_path = Path(getattr(model, 'ckpt_path', '') or args.model)
         meta = {'type': 'meta', 'schema': 1, 'created_utc': datetime.now(timezone.utc).isoformat(),
                 'source_name': source.name, 'source_identity': identity, 'inputs': identities,
                 'model': args.model, 'model_sha256': sha256(weight_path) if weight_path.is_file() else None,
                 'device': args.device, 'imgsz': args.imgsz, 'conf': args.conf, 'classes': classes,
+                'model_to_coco_classes': class_map,
                 'stride': args.stride, 'source_fps': fps, 'preview_fps': fps / args.stride,
                 'ultralytics': ultralytics.__version__, 'tracking': 'class-aware-greedy-iou',
                 'timing_scope': 'host wall time: detector + output CPU transfer + tracker; excludes preview encoding',
@@ -100,7 +114,7 @@ def analyze(args):
             if first_size is None:
                 first_size = (width, height)
                 # Warmup is kept outside steady-state timing; no tracker history pollution.
-                warmup = model.predict(frame, imgsz=args.imgsz, conf=args.conf, classes=classes, device=args.device, verbose=False)[0]
+                warmup = model.predict(frame, imgsz=args.imgsz, conf=args.conf, classes=prediction_classes, device=args.device, verbose=False)[0]
                 warmup.boxes.data.cpu().tolist()
                 ff_log = (out / 'encoder.log').open('w', encoding='utf-8')
                 command = [imageio_ffmpeg.get_ffmpeg_exe(), '-hide_banner', '-loglevel', 'error',
@@ -113,12 +127,12 @@ def analyze(args):
             elif (width, height) != first_size:
                 raise ValueError('서로 다른 크기의 이미지입니다. 동일 해상도의 폴더를 사용하세요.')
             t0 = time.perf_counter()
-            result = model.predict(frame, imgsz=args.imgsz, conf=args.conf, classes=classes,
+            result = model.predict(frame, imgsz=args.imgsz, conf=args.conf, classes=prediction_classes,
                                    device=args.device, verbose=False)[0]
             # CPU conversion synchronizes GPU work before stopping the timer.
             boxes = result.boxes.data.cpu().tolist()
             detections = [{'box': [round(float(x), 2) for x in row[:4]], 'confidence': round(float(row[-2]), 5),
-                           'class_id': int(row[-1]), 'label': str(result.names[int(row[-1])])} for row in boxes]
+                           'class_id': class_map[int(row[-1])], 'label': str(result.names[int(row[-1])])} for row in boxes]
             if images:
                 tracker = Tracker()  # Independent stills never share an identity.
             detections = tracker.update(detections, frame_index / fps)
