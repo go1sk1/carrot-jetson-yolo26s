@@ -24,7 +24,7 @@ def launch():
         os.environ.setdefault('TK_LIBRARY', str(local_tcl / 'tk8.6'))
     root = tk.Tk()
     root.title('Sidevision — 녹화 영상 시험도구')
-    root.geometry('1080x900')
+    root.geometry(f'1080x{min(800, root.winfo_screenheight()-100)}+20+20')
     repo = Path(__file__).resolve().parents[2]
     source, model, device = tk.StringVar(), tk.StringVar(value='yolo26s.pt'), tk.StringVar(value='cpu')
     stride, limit = tk.StringVar(value='1'), tk.StringVar(value='0')
@@ -36,6 +36,8 @@ def launch():
     previews = queue.Queue(maxsize=1)
     preview_photo = None
     export_busy = False
+    editors = []
+    selected_result = None
     result_text = tk.StringVar(value='이번 실행 결과: 아직 없음')
     ttk.Label(root, text='Sidevision · 영상 분석', font=('', 19)).pack(pady=12)
     ttk.Label(root, text='기본 모델: YOLO26s 640 · 실제 Jetson은 FP16 엔진 사용 · 차량 제어 없음').pack()
@@ -59,11 +61,12 @@ def launch():
     log = tk.Text(root, height=5, wrap='word'); log.pack(fill='x', padx=12)
     buttons=ttk.Frame(root,padding=12);buttons.pack(fill='x')
     def start():
-        nonlocal proc, last_result, cancel_pending, preview_photo
+        nonlocal proc, last_result, cancel_pending, preview_photo, selected_result
         if proc and proc.poll() is None:
             return
         try:
             last_result = None
+            selected_result = None
             result_text.set('이번 실행 결과: 입력 확인 중')
             if not Path(source.get()).exists(): raise ValueError('입력 파일을 선택하세요.')
             s, n = int(stride.get()), int(limit.get())
@@ -109,9 +112,11 @@ def launch():
         else:
             messagebox.showinfo('결과', '이번 분석 결과가 없습니다. 저장 결과 선택으로 기존 보고서를 열 수 있습니다.')
     def open_result(directory):
+        nonlocal selected_result
         try:
             from .reports import refresh_report
             report = refresh_report(directory)
+            selected_result = Path(directory)
             messages.put(f'보고서 열기: {report}\n')
             webbrowser.open(report.as_uri() + '?view=' + str(time.time_ns()))
         except Exception as e:
@@ -120,6 +125,20 @@ def launch():
         path = filedialog.askopenfilename(title='열 보고서 선택', initialdir=output.get(), filetypes=[('분석 보고서', 'report.html')])
         if path:
             open_result(Path(path).parent)
+    def edit_result():
+        nonlocal selected_result
+        candidate = selected_result or last_result
+        if candidate is None or not (candidate/'report.html').exists():
+            path = filedialog.askopenfilename(title='정답을 편집할 분석 보고서 선택', initialdir=output.get(), filetypes=[('분석 보고서','report.html')])
+            if not path: return
+            candidate = Path(path).parent
+        try:
+            from .editor import Editor
+            editor = Editor(root, candidate, source.get())
+            editors.append(editor)
+            selected_result = candidate
+        except Exception as e:
+            messagebox.showerror('정답 편집 열기 실패',str(e))
     def dataset_dialog():
         if export_busy:
             messagebox.showinfo('내보내기 중', '현재 학습 자료 생성이 끝날 때까지 기다려 주세요.')
@@ -164,7 +183,8 @@ def launch():
     ttk.Button(buttons,text='중단',command=stop).pack(side='left',padx=5)
     ttk.Button(buttons,text='결과 열기',command=view).pack(side='left',padx=5)
     ttk.Button(buttons,text='저장 결과 선택',command=choose_result).pack(side='left',padx=5)
-    ttk.Button(buttons,text='학습 자료 만들기',command=dataset_dialog).pack(side='left',padx=5)
+    ttk.Button(buttons,text='정답 편집 / 학습 자료',command=edit_result).pack(side='left',padx=5)
+    ttk.Button(buttons,text='기존 JSON 변환',command=dataset_dialog).pack(side='left',padx=5)
     def poll():
         nonlocal preview_photo
         if proc and proc.poll() is not None and result_text.get().endswith('(분석 중)'):
@@ -188,6 +208,8 @@ def launch():
         root.after(100,poll)
     def close():
         nonlocal closing
+        for editor in editors:
+            if editor.winfo_exists() and not editor.close(): return
         if export_busy:
             messagebox.showinfo('내보내기 중', '학습 자료 저장이 끝난 뒤 창을 닫아 주세요.')
             return
