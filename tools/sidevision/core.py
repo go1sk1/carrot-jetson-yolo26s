@@ -1,6 +1,7 @@
 """Dependency-free tracking, statistics and reproducible input identity."""
 import hashlib
 from pathlib import Path
+from functools import lru_cache
 
 
 def sha256(path):
@@ -9,6 +10,17 @@ def sha256(path):
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
             h.update(chunk)
     return h.hexdigest()
+
+
+@lru_cache(maxsize=512)
+def _immutable_digest(path, device, inode, size, modified, changed):
+    return sha256(path)
+
+
+def immutable_digest(path):
+    """Polling queues only: avoid rereading unchanged immutable artifacts."""
+    p=Path(path);s=p.stat()
+    return _immutable_digest(str(p.absolute()),s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
 
 
 def percentile(values, q):

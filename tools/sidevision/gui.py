@@ -26,7 +26,7 @@ def launch():
     root.title('Sidevision — 녹화 영상 시험도구')
     root.geometry(f'1080x{min(800, root.winfo_screenheight()-100)}+20+20')
     repo = Path(__file__).resolve().parents[2]
-    source, model, device = tk.StringVar(), tk.StringVar(value='yolo26s.pt'), tk.StringVar(value='cpu')
+    source, model, device = tk.StringVar(), tk.StringVar(value='auto'), tk.StringVar(value='cpu')
     stride, limit = tk.StringVar(value='1'), tk.StringVar(value='0')
     output = tk.StringVar(value=str(repo / 'sidevision-data' / 'runs'))
     proc, last_result = None, None
@@ -38,37 +38,122 @@ def launch():
     export_busy = False
     editors = []
     selected_result = None
+    folder_queue = []
+    folder_mode = False
+    completed_results = []
+    handled_proc = None
     result_text = tk.StringVar(value='이번 실행 결과: 아직 없음')
     ttk.Label(root, text='Sidevision · 영상 분석', font=('', 19)).pack(pady=12)
-    ttk.Label(root, text='기본 모델: YOLO26s 640 · 실제 Jetson은 FP16 엔진 사용 · 차량 제어 없음').pack()
+    ttk.Label(root, text='영상 분석 → 정답 수정 → 수정 완료 · 다음 분석은 검증된 누적 모델 + 공통 규칙 사용').pack()
     form = ttk.Frame(root, padding=12); form.pack(fill='x')
     def field(row, label, var):
         ttk.Label(form, text=label).grid(row=row, column=0, sticky='w', padx=5, pady=6)
         ttk.Entry(form, textvariable=var, width=70).grid(row=row, column=1, sticky='ew')
     field(0, '입력 파일 / 이미지 폴더', source)
-    ttk.Button(form, text='영상 선택', command=lambda: source.set(filedialog.askopenfilename() or source.get())).grid(row=0,column=2)
+    ttk.Button(form, text='영상 폴더 선택 · 자동 분석', command=lambda: choose_folder()).grid(row=0,column=2)
     ttk.Button(form, text='이미지 폴더', command=lambda: source.set(filedialog.askdirectory() or source.get())).grid(row=1,column=2)
-    field(1, '모델 (.pt / .engine)', model)
+    field(1, '모델 (auto=누적 모델 자동)', model)
     ttk.Button(form,text='모델 선택',command=lambda:model.set(filedialog.askopenfilename(filetypes=[('모델','*.pt *.engine')]) or model.get())).grid(row=2,column=2)
     field(2, '실행 장치 (cpu / 0)', device)
     field(3, '프레임 간격 (1=전체)', stride)
     field(4, '분석 프레임 제한 (0=전체)', limit)
     field(5, '결과 보관 폴더', output)
+    ttk.Button(form, text='단일 영상 선택', command=lambda: source.set(filedialog.askopenfilename() or source.get())).grid(row=3,column=2)
+    advanced_widgets = [widget for widget in form.winfo_children() if int(widget.grid_info().get('row', 0)) > 0]
+    for widget in advanced_widgets: widget.grid_remove()
+    settings_bar = ttk.Frame(root); settings_bar.pack(fill='x', padx=12)
+    advanced_visible = False
+    def toggle_settings():
+        nonlocal advanced_visible
+        advanced_visible = not advanced_visible
+        for widget in advanced_widgets:
+            if advanced_visible: widget.grid()
+            else: widget.grid_remove()
+        if advanced_visible: advanced_actions.pack(fill='x', before=buttons, padx=12)
+        else: advanced_actions.pack_forget()
+    ttk.Button(settings_bar, text='고급 분석 설정', command=toggle_settings).pack(side='left')
+    analyze_road=tk.BooleanVar(value=True)
+    ttk.Checkbutton(settings_bar,text='도로·차선도 분석',variable=analyze_road).pack(side='left')
+    policy_status = tk.StringVar()
+    ttk.Label(settings_bar, textvariable=policy_status).pack(side='left', padx=8)
+    def update_policy_status():
+        from .profile import load_profile
+        try:
+            profile = load_profile()
+            active = profile['active_model']
+            selected = ('누적 모델' if active else '기본 YOLO26s') + ' 자동 선택' if model.get() == 'auto' else '수동 모델 선택'
+            policy_status.set(f"{selected} · 차량 중복 정리 {'켜짐' if profile['rules']['vehicle_duplicate_filter'] else '꺼짐'} · 규칙 v{profile['revision']}")
+        except Exception as e:
+            policy_status.set(f'인식 설정 확인 필요: {e}')
+    update_policy_status()
+    root.bind('<FocusIn>', lambda _: update_policy_status())
+    def policy_dialog():
+        from .profile import load_profile, set_duplicate_filter
+        dialog = tk.Toplevel(root); dialog.title('공통 인식 규칙'); dialog.geometry('620x200')
+        enabled = tk.BooleanVar(value=load_profile()['rules']['vehicle_duplicate_filter'])
+        ttk.Checkbutton(dialog, text='car / truck / bus 박스가 80% 이상 겹치면 신뢰도가 높은 하나만 유지', variable=enabled).pack(padx=12,pady=12)
+        ttk.Label(dialog,text='실제 트럭을 car로 강제 변경하지 않습니다.\n개별 상자 수정·삭제는 수정 완료 후 누적 학습에 반영합니다.\n겹친 서로 다른 차량이 합쳐질 수 있으므로 필요하면 이 규칙을 끄세요.').pack(pady=8)
+        def save_policy():
+            try:
+                set_duplicate_filter(enabled.get()); update_policy_status(); dialog.destroy()
+            except Exception as e: messagebox.showerror('규칙 저장 실패',str(e),parent=dialog)
+        ttk.Button(dialog,text='다음 분석에 적용',command=save_policy).pack()
+    ttk.Button(settings_bar,text='공통 규칙',command=policy_dialog).pack(side='right')
     preview_label = ttk.Label(root, text='분석을 시작하면 현재 분석 중인 영상과 검출 상자가 표시됩니다.', anchor='center')
     preview_label.pack(fill='both', expand=True, padx=12, pady=4)
     preview_status = tk.StringVar(value='분석 속도에 맞춰 표시 · 원본 재생속도와 다를 수 있습니다')
     ttk.Label(root, textvariable=preview_status).pack()
     ttk.Label(root, textvariable=result_text, wraplength=1000).pack(fill='x', padx=12)
+    completed_box = ttk.Combobox(root, state='readonly')
+    completed_box.pack(fill='x', padx=12)
+    def select_completed(_=None):
+        nonlocal selected_result
+        index = completed_box.current()
+        if 0 <= index < len(completed_results):
+            selected_result = completed_results[index][1]
+            edit_result()
+    completed_box.bind('<<ComboboxSelected>>', select_completed)
     log = tk.Text(root, height=5, wrap='word'); log.pack(fill='x', padx=12)
     buttons=ttk.Frame(root,padding=12);buttons.pack(fill='x')
-    def start():
+    advanced_actions = ttk.Frame(root)
+    def choose_folder():
+        nonlocal folder_mode, selected_result
+        if proc and proc.poll() is None:
+            messagebox.showinfo('분석 중', '현재 폴더 분석을 마치거나 중단한 후 선택하세요.')
+            return
+        directory = filedialog.askdirectory(title='영상과 rlog가 함께 들어 있는 폴더 선택 (하위 폴더 포함)')
+        if not directory: return
+        try:
+            from .folders import scan_folder
+            pairs = scan_folder(directory)
+            if not pairs: raise ValueError('분석 가능한 영상이 없습니다.')
+            folder_queue[:] = pairs
+            completed_results.clear()
+            selected_result = None
+            completed_box['values'] = []
+            completed_box.set('완료된 구간이 여기에 표시됩니다.')
+            folder_mode = True
+            messages.put(f"폴더 자동 분석: 영상 {len(pairs)}개 · rlog 연결 {sum(p['rlog'] is not None for p in pairs)}개\n")
+            next_segment()
+        except Exception as e: messagebox.showerror('폴더 선택 실패',str(e))
+    def next_segment():
+        if folder_queue:
+            pair = folder_queue.pop(0)
+            source.set(str(pair['video']))
+            start(from_folder=True)
+    def start(from_folder=False):
         nonlocal proc, last_result, cancel_pending, preview_photo, selected_result
+        nonlocal folder_mode
         if proc and proc.poll() is None:
             return
         try:
+            if not from_folder:
+                folder_mode = False
+                folder_queue.clear()
             last_result = None
-            selected_result = None
+            if not from_folder: selected_result = None
             result_text.set('이번 실행 결과: 입력 확인 중')
+            update_policy_status()
             if not Path(source.get()).exists(): raise ValueError('입력 파일을 선택하세요.')
             s, n = int(stride.get()), int(limit.get())
             if s < 1 or n < 0: raise ValueError('간격은 1 이상, 제한은 0 이상이어야 합니다.')
@@ -79,10 +164,11 @@ def launch():
             preview_photo = None
             preview_label.configure(image='', text='모델을 불러오고 첫 프레임을 분석하는 중입니다…')
             preview_status.set('분석 준비 중')
-            cmd=[sys.executable,'-m','tools.sidevision','analyze',source.get(),'--output',str(last_result),
+            cmd=[sys.executable,'-B','-m','tools.sidevision','analyze',source.get(),'--output',str(last_result),
                  '--model',model.get(),'--device',device.get(),'--stride',str(s),'--max-frames',str(n),'--live-preview']
+            if analyze_road.get():cmd.append('--road')
             proc=subprocess.Popen(cmd,cwd=repo,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace',
-                                  env={**__import__('os').environ,'PYTHONUTF8':'1','PYTHONUNBUFFERED':'1'})
+                                  env={**__import__('os').environ,'PYTHONUTF8':'1','PYTHONUNBUFFERED':'1','PYTHONDONTWRITEBYTECODE':'1'})
             current_proc=proc
             def read():
                 for line in current_proc.stdout:
@@ -97,14 +183,22 @@ def launch():
                 messages.put(f'\n종료 코드: {current_proc.wait()}\n')
             threading.Thread(target=read,daemon=True).start()
         except Exception as e:
+            folder_queue.clear()
+            folder_mode = False
             result_text.set(f'이번 실행 시작 실패: {e}')
             messagebox.showerror('시작 실패',str(e))
     def stop():
-        nonlocal cancel_pending
+        nonlocal cancel_pending, folder_mode
+        folder_queue.clear()
+        folder_mode = False
         if proc and proc.poll() is None:
             cancel_pending = True
             messages.put('현재 프레임 처리 후 중단합니다. 부분 결과는 완료 결과로 사용하지 마세요.\n')
     def view():
+        candidate = selected_result or last_result
+        if candidate and (candidate/'report.html').exists():
+            open_result(candidate)
+            return
         if proc and proc.poll() is None:
             messagebox.showinfo('분석 중', '현재 분석이 끝난 뒤 결과를 열 수 있습니다.')
             return
@@ -184,16 +278,71 @@ def launch():
                     export_busy = False
             threading.Thread(target=work,daemon=True).start()
         ttk.Button(dialog,text='검토 완료 장면을 이미지 + YOLO 정답으로 저장',command=export).grid(row=5,column=0,columnspan=3)
-    ttk.Button(buttons,text='분석 시작',command=start).pack(side='left',padx=5)
+    ttk.Button(advanced_actions,text='수동 분석 시작',command=start).pack(side='left',padx=5)
     ttk.Button(buttons,text='중단',command=stop).pack(side='left',padx=5)
-    ttk.Button(buttons,text='결과 열기',command=view).pack(side='left',padx=5)
-    ttk.Button(buttons,text='저장 결과 선택',command=choose_result).pack(side='left',padx=5)
-    ttk.Button(buttons,text='정답 편집 / 학습 자료',command=edit_result).pack(side='left',padx=5)
-    ttk.Button(buttons,text='기존 JSON 변환',command=dataset_dialog).pack(side='left',padx=5)
+    ttk.Button(buttons,text='분석 보고서',command=view).pack(side='left',padx=5)
+    def road_result():
+        try:
+            pointer = repo/'sidevision-data'/'config'/'road-comparison.json'
+            if not pointer.is_file():
+                messagebox.showinfo('도로·차선 비교', '아직 완료된 젯슨 비교 결과가 없습니다.')
+                return
+            report = Path(json.loads(pointer.read_text(encoding='utf-8'))['report'])
+            if not report.is_file():
+                raise FileNotFoundError('비교 보고서가 이동되거나 삭제되었습니다.')
+            webbrowser.open(report.resolve().as_uri() + '?view=' + str(time.time_ns()))
+        except Exception as exc:
+            messagebox.showerror('도로·차선 비교 열기 실패', str(exc))
+    ttk.Button(buttons,text='도로·차선 비교',command=road_result).pack(side='left',padx=5)
+    def neural_panel():
+        from .neural_ui import launch as launch_neural
+        panel=launch_neural(root)
+        if panel is not None:editors.append(panel)
+    ttk.Button(buttons,text='통합신경망',command=neural_panel).pack(side='left',padx=5)
+    def learning_panel():
+        from .learning_ui import launch as launch_learning
+        editors.append(launch_learning(root))
+    ttk.Button(buttons,text='주행 수정 후보 · Drive / USB',command=learning_panel).pack(side='left',padx=5)
+    ttk.Button(advanced_actions,text='저장 결과 선택',command=choose_result).pack(side='left',padx=5)
+    ttk.Button(buttons,text='정답 수정',command=edit_result).pack(side='left',padx=5)
+    ttk.Button(advanced_actions,text='기존 JSON 변환',command=dataset_dialog).pack(side='left',padx=5)
+    def bundle_export():
+        nonlocal export_busy
+        if export_busy: return
+        path = filedialog.asksaveasfilename(title='젯슨 이전 묶음 저장', defaultextension='.zip',
+            initialfile='sidevision-jetson-'+time.strftime('%Y%m%d-%H%M%S')+'.zip', filetypes=[('이전 묶음','*.zip')])
+        if not path: return
+        export_busy = True
+        def work():
+            nonlocal export_busy
+            try:
+                from .profile import export_bundle
+                export_bundle(path)
+                messages.put(f'젯슨 이전 묶음 저장 완료 (모델 + 규칙 + 적용 코드): {path}\n')
+            except Exception as e: messages.put(f'젯슨 이전 묶음 저장 실패: {e}\n')
+            finally: export_busy = False
+        threading.Thread(target=work,daemon=True).start()
+    ttk.Button(buttons,text='젯슨 이전 묶음 저장',command=bundle_export).pack(side='left',padx=5)
     def poll():
-        nonlocal preview_photo
-        if proc and proc.poll() is not None and result_text.get().endswith('(분석 중)'):
+        nonlocal preview_photo, handled_proc, selected_result, folder_mode
+        if proc and proc.poll() is not None and handled_proc is not proc:
+            handled_proc = proc
             result_text.set(f'이번 실행 결과: {last_result} (종료 코드 {proc.returncode})')
+            if proc.returncode == 0 and last_result:
+                completed_results.append((source.get(), last_result))
+                completed_box['values'] = [f'{i+1}. {Path(s).name}' for i,(s,_) in enumerate(completed_results)]
+                completed_box.current(len(completed_results)-1)
+                selected_result = last_result
+                if not folder_queue and not closing and not cancel_pending:
+                    edit_result()
+            elif folder_mode:
+                folder_queue.clear()
+                folder_mode = False
+                messages.put('분석 실패로 나머지 구간의 자동 실행을 중단했습니다.\n')
+            if folder_mode and folder_queue and not closing:
+                root.after(0, next_segment)
+            else:
+                folder_mode = False
         while not messages.empty(): log.insert('end',messages.get());log.see('end')
         try:
             item = previews.get_nowait()

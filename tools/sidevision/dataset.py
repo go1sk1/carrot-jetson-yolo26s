@@ -57,6 +57,10 @@ def export_dataset(annotations, source, output, split='train'):
     if split not in ('train', 'val', 'test'):
         raise ValueError('분할은 train/val/test 중 하나여야 합니다.')
     source, output = Path(source).resolve(strict=True), Path(output).resolve()
+    from .comma_log import segment_key
+    route = segment_key(str(source), r'(?:qcamera|fcamera)')
+    if route:
+        document['route_id'] = route[0]
     if output.exists():
         raise FileExistsError('기존 자료를 보호합니다. 새 출력 폴더를 지정하세요.')
     if source.is_dir() and (source == output or source in output.parents):

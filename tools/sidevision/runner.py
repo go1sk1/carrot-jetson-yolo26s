@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .core import Tracker, sha256, timing_summary
+from .profile import resolve_model, filter_detections
 
 IMAGE_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
 
@@ -69,15 +70,18 @@ def analyze(args):
     started = time.perf_counter()
     last_preview = 0.
     try:
-        model = YOLO(args.model)
+        selected_model, recognition = resolve_model(args.model, getattr(args, 'profile', None))
+        model = YOLO(selected_model)
         class_map = canonical_class_map(model.names)
         prediction_classes = [native for native,canonical in class_map.items() if canonical in classes]
         if not prediction_classes:
             raise ValueError('선택한 모델에 요청한 물체 종류가 없습니다.')
-        weight_path = Path(getattr(model, 'ckpt_path', '') or args.model)
+        weight_path = Path(getattr(model, 'ckpt_path', '') or selected_model)
         meta = {'type': 'meta', 'schema': 1, 'created_utc': datetime.now(timezone.utc).isoformat(),
-                'source_name': source.name, 'source_identity': identity, 'inputs': identities,
-                'model': args.model, 'model_sha256': sha256(weight_path) if weight_path.is_file() else None,
+                'source_name': source.name, 'source_path': str(source), 'source_identity': identity, 'inputs': identities,
+                'model': selected_model, 'model_selection': args.model,
+                'recognition_profile': recognition,
+                'model_sha256': sha256(weight_path) if weight_path.is_file() else None,
                 'device': args.device, 'imgsz': args.imgsz, 'conf': args.conf, 'classes': classes,
                 'model_to_coco_classes': class_map,
                 'stride': args.stride, 'source_fps': fps, 'preview_fps': fps / args.stride,
@@ -86,6 +90,14 @@ def analyze(args):
                 'timestamp_scope': 'CFR frame index / FPS; not sensor timestamps; VFR input must be normalized',
                 'control_enabled': False, 'accuracy_measured': False}
         meta['live_preview'] = bool(getattr(args, 'live_preview', False))
+        road_predictor=None
+        if getattr(args,'road',False):
+            from .mask_runtime import Predictor
+            road_predictor=Predictor();meta['road_model']=road_predictor.metadata
+            (out/'masks').mkdir()
+        from .folders import find_log
+        matched_log = find_log(source) if source.is_file() else None
+        meta['rlog_path'] = str(matched_log) if matched_log else None
         stream = (out / 'detections.jsonl').open('w', encoding='utf-8')
         stream.write(json.dumps(meta, ensure_ascii=False) + '\n')
         tracker = Tracker(max_gap_s=max(.5, 2 * args.stride / fps))
@@ -133,14 +145,24 @@ def analyze(args):
             boxes = result.boxes.data.cpu().tolist()
             detections = [{'box': [round(float(x), 2) for x in row[:4]], 'confidence': round(float(row[-2]), 5),
                            'class_id': class_map[int(row[-1])], 'label': str(result.names[int(row[-1])])} for row in boxes]
+            raw_detections = detections
+            detections = filter_detections(detections, recognition['rules'])
             if images:
                 tracker = Tracker()  # Independent stills never share an identity.
             detections = tracker.update(detections, frame_index / fps)
             elapsed = (time.perf_counter() - t0) * 1000
+            if road_predictor is not None:
+                road_begin=time.perf_counter();masks=road_predictor.predict(frame)
+                for label,mask in zip(('road','lane'),masks):
+                    if not cv2.imwrite(str(out/'masks'/f'{frame_index:06d}-{label}.png'),mask.astype('uint8')*255):
+                        raise OSError('YOLOP mask save failed')
+                meta['road_last_processing_ms']=(time.perf_counter()-road_begin)*1000
             record = {'type': 'frame', 'index': frame_index, 'source_time_s': frame_index / fps,
                       'preview_time_s': len(records) * args.stride / fps, 'width': width, 'height': height,
                       'processing_ms': elapsed, 'decode_ms': decoded_ms,
-                      'detections': detections, 'image_name': images[frame_index].name if images else None}
+                      'detections': detections, 'raw_detections': raw_detections,
+                      'duplicate_boxes_removed': len(raw_detections)-len(detections),
+                      'image_name': images[frame_index].name if images else None}
             records.append(record)
             frame_indices.append(frame_index)
             times.append(elapsed)

@@ -5,6 +5,9 @@ from .runner import canonical_class_map
 
 
 class TrainingTest(unittest.TestCase):
+    def test_same_drive_different_segments_rejected(self):
+        with self.assertRaises(ValueError):
+            check_separation({'route_ids':{'same-drive'}},{'route_ids':{'same-drive'}})
     def test_settings_require_validation_confirmation(self):
         config={'epochs':1,'batch':2,'imgsz':64,'device':'cpu','separate_drive_confirmed':True}
         validate_settings(config)

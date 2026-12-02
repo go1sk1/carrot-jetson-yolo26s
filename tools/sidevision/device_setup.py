@@ -1,0 +1,42 @@
+"""Interactive hotspot setup and receive-only observer launcher."""
+import argparse
+from datetime import datetime,timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+import uuid
+
+
+def wifi():
+    subprocess.run(['nmcli','radio','wifi','on'],check=True)
+    subprocess.run(['nmcli','device','wifi','list','--rescan','yes'],check=True)
+    ssid=input('휴대폰 핫스팟 이름 (SSID): ').strip()
+    if not ssid or len(ssid.encode('utf-8'))>32:raise ValueError('Invalid SSID')
+    # nmcli prompts without exposing the password in arguments, logs or source.
+    subprocess.run(['nmcli','--ask','device','wifi','connect',ssid,'name','sidevision-hotspot'],check=True)
+    subprocess.run(['nmcli','connection','modify','sidevision-hotspot','connection.autoconnect','yes',
+                    'connection.autoconnect-priority','20','ipv4.route-metric','600','ipv6.route-metric','600'],check=True)
+    subprocess.run(['nmcli','networking','connectivity','check'],check=True)
+    print('핫스팟이 켜져 있으면 자동 재연결합니다. 콤마 USB 연결은 별도로 유지됩니다.')
+
+
+def observe(root):
+    root=Path(root)
+    # Avoid opening a second WebRTC observer when the earlier manual unit runs.
+    old=subprocess.run(['systemctl','is-active','--quiet','sidevision-observer.service'])
+    if old.returncode==0:raise RuntimeError('기존 수동 observer가 실행 중입니다. 먼저 종료하세요.')
+    output=root/'sessions'/(datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:8])
+    cmd=[sys.executable,'-B','-m','tools.sidevision.live','--engine',str(root/'models/yolo26s-fp16.plan'),
+         '--metadata',str(root/'models/model-meta.json'),'--profile',str(root/'models/profile.json'),
+         '--road-engine',str(root/'models/yolop-fp16.plan'),'--review-spool',str(root/'candidates'),
+         '--output',str(output),'--duration','3600','--max-fps','5','--max-mb','128']
+    result=subprocess.run(cmd)
+    raise SystemExit(result.returncode)
+
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser();p.add_argument('action',choices=('wifi','observe'));p.add_argument('--root',type=Path)
+    args=p.parse_args()
+    if args.action=='wifi':wifi()
+    else:observe(args.root)

@@ -1,0 +1,494 @@
+"""Independent comma camera observer. No cereal publishers, CAN or control outputs."""
+import argparse
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from datetime import datetime, timezone
+import json
+import logging
+import importlib.metadata
+import math
+from pathlib import Path
+import shutil
+import signal
+import time
+from urllib.parse import urlsplit
+import uuid
+
+import aiohttp
+
+from .core import sha256, timing_summary
+from .live_protocol import FrameSync, SERVICES, StateHistory, decode_compact, rtp_timestamp
+
+
+def atomic_json(path, value):
+    temporary = path.with_suffix('.pending')
+    temporary.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    temporary.replace(path)
+
+
+class Detector:
+    """All CUDA and image work is owned by one worker thread."""
+    def __init__(self, args):
+        self.args, self.engine, self.session = args, None, None
+        self.road_engine = None
+        self.brightness = None
+
+    def process(self, frame, session, timestamp):
+        import cv2
+        import numpy as np
+        from .core import Tracker
+        from .native_trt import prepare, decode
+        from .profile import load_profile, filter_detections
+        from .trt_backend import TrtEngine
+        if self.engine is None:
+            cv2.setNumThreads(1)
+            self.meta = json.loads(self.args.metadata.read_text())
+            self.profile = load_profile(self.args.profile)
+            if not self.meta.get('end2end'):
+                raise ValueError('End-to-end YOLO export required')
+            self.engine = TrtEngine(str(self.args.engine))
+            size = self.meta['imgsz']
+            if self.engine.input_shapes != {'images': (1,3,size,size)} or len(self.engine.outputs) != 1:
+                raise ValueError('Unexpected TensorRT bindings')
+            self.engine.host_input('images').fill(0)
+            for _ in range(20):
+                self.engine.run()
+            self.engine.capture_graph()
+        if self.session != session:
+            self.tracker, self.session = Tracker(), session
+            self.brightness = None
+        begin = time.monotonic()
+        pixels = frame.to_ndarray(format='bgr24')
+        tensor, transform = prepare(pixels, self.meta['imgsz'])
+        np.copyto(self.engine.host_input('images'), tensor, casting='same_kind')
+        before_infer = time.monotonic()
+        output = next(iter(self.engine.run().values()))
+        inference_ms = (time.monotonic()-before_infer)*1000
+        raw = decode(output, transform, self.meta)
+        filtered = filter_detections(raw, self.profile['rules'])
+        tracked = self.tracker.update(filtered, timestamp)
+        masks = None
+        if getattr(self.args, 'road_engine', None):
+            from .road import prepare as road_prepare, decode as road_decode
+            if self.road_engine is None:
+                self.road_engine = TrtEngine(str(self.args.road_engine))
+                if self.road_engine.input_shapes != {'images': (1,3,416,640)} or set(self.road_engine.outputs) != {'road','lane'}:
+                    raise ValueError('Expected YOLOP 640x416 segmentation engine')
+            road_tensor, road_transform = road_prepare(pixels, 'yolop')
+            self.road_engine.load_inputs({'images':road_tensor})
+            road_outputs = self.road_engine.run()
+            masks = road_decode(road_outputs['road'],road_outputs['lane'],road_transform,'yolop')
+        brightness = float(pixels[::16,::16].mean()/255)
+        jump = 1 if self.brightness is None else abs(brightness-self.brightness)
+        self.brightness = brightness
+        processing_ms = (time.monotonic()-begin)*1000
+        h,w = pixels.shape[:2]
+        preview = pixels
+        if w > 960 and not getattr(self.args, 'review_spool', None):
+            preview = cv2.resize(pixels,(960,max(2,round(h*960/w))))
+        ok,jpeg = cv2.imencode('.jpg',preview,[cv2.IMWRITE_JPEG_QUALITY,82])
+        if not ok:
+            raise RuntimeError('Preview encoding failed')
+        return {'width':w,'height':h, 'detections':tracked,'raw_detections':raw,
+                'processing_ms':processing_ms,'inference_transfer_ms':inference_ms,
+                'duplicate_boxes_removed':len(raw)-len(filtered),
+                'brightness_jump':jump, '_masks':masks,
+                'cuda_graph': self.engine.graph_exec is not None}, jpeg.tobytes()
+
+    def close(self):
+        if self.road_engine is not None:
+            self.road_engine.close()
+        if self.engine is not None:
+            self.engine.close()
+
+
+class Observer:
+    def __init__(self, args):
+        self.args = args
+        args.output.mkdir(parents=True,exist_ok=False)
+        self.started = time.monotonic()
+        self.stop = asyncio.Event()
+        self.state, self.reason = 'starting',''
+        self.counts = {'received':0,'processed':0,'queue_dropped':0,'stale_dropped':0,
+                       'reconnections':0,'exact_model_matches':0,'mapped_frames':0,
+                       'metadata_errors':0,'stream_requests':0,'connected_sessions':0}
+        self.frame_queue = asyncio.Queue(maxsize=1)
+        self.executor = ThreadPoolExecutor(max_workers=1,thread_name_prefix='sidevision-detector')
+        self.detector = Detector(args)
+        self.history, self.sync = StateHistory(), FrameSync()
+        self.session_id = None
+        self.route_id = None
+        self.source_segment_index = None
+        self.last_frame_at, self.last_result_at = None,None
+        self.processing, self.local_latency = [],[]
+        self.disk_bytes = 0
+        self.state_counts = {}
+        self.stream = (args.output/'observations.jsonl').open('w',encoding='utf-8')
+        self.preview = (args.output/'frames.mjpeg').open('wb')
+        self.meta = {'schema':'sidevision-live-v1','observation_only':True,
+                     'simulation': args.simulation,'endpoint':args.endpoint,
+                     'camera':'road','created_utc':datetime.now(timezone.utc).isoformat(),
+                     'engine_sha256':sha256(args.engine),'metadata_sha256':sha256(args.metadata),
+                     'profile_sha256':sha256(args.profile),'max_fps':args.max_fps,
+                     'observer_source_sha256':sha256(Path(__file__)),
+                     'protocol_source_sha256':sha256(Path(__file__).with_name('live_protocol.py')),
+                     'runtime_versions':{name:importlib.metadata.version(name)
+                                         for name in ('aiortc','aiohttp','av','cryptography','pyopenssl')},
+                     'timing_note':'receive-to-result is Jetson local time; not camera-to-result latency',
+                     'state_note':'compact state omits cereal valid/alive/logMonoTime; display evidence only'}
+        atomic_json(args.output/'meta.json',self.meta)
+        self.recorder = None
+        if getattr(args, 'review_spool', None):
+            from .learning_events import EventRecorder
+            self.meta['road_engine_sha256'] = sha256(args.road_engine) if args.road_engine else None
+            self.meta['review_rules_sha256'] = sha256(Path(__file__).with_name('learning_events.py'))
+            self.recorder = EventRecorder(args.review_spool, self.meta)
+            atomic_json(args.output/'meta.json',self.meta)
+        self.transition('starting')
+
+    def transition(self, state, reason=''):
+        if self.stop.is_set() and self.state == 'storage_limit' and state != 'failed':
+            return
+        changed = state != self.state or reason != self.reason
+        if changed:
+            print(json.dumps({'state':state,'reason':reason},ensure_ascii=False),flush=True)
+        self.state,self.reason = state,str(reason)[:300]
+        self.state_counts[state] = self.state_counts.get(state,0)+1
+        if changed:
+            self.write({'type':'state','state':state,'reason':self.reason,
+                        'elapsed_s':time.monotonic()-self.started})
+        self.status()
+
+    def status(self):
+        now = time.monotonic()
+        age = None if self.last_result_at is None else now-self.last_result_at
+        valid = self.session_id is not None and self.state == 'receiving' and age is not None and age <= .5
+        atomic_json(self.args.output/'status.json', {
+            'state':self.state,'reason':self.reason,'observation_only':True,
+            'simulation':self.args.simulation,'result_fresh':valid,
+            'last_result_age_ms':None if age is None else age*1000,
+            'elapsed_s':now-self.started,'session':self.session_id,'counts':self.counts,
+            'written_bytes':self.disk_bytes})
+
+    def limits_ok(self):
+        free = shutil.disk_usage(self.args.output).free
+        if free < self.args.reserve_mb*1024**2 or self.disk_bytes >= self.args.max_mb*1024**2:
+            self.transition('storage_limit','Recording stopped; existing results retained')
+            self.stop.set()
+            return False
+        return True
+
+    def write(self, record):
+        encoded = json.dumps(record,ensure_ascii=False,allow_nan=False)+'\n'
+        self.stream.write(encoded)
+        self.stream.flush()
+        self.disk_bytes += len(encoded.encode('utf-8'))
+
+    async def consume(self):
+        next_at = 0
+        loop = asyncio.get_running_loop()
+        while not self.stop.is_set():
+            await asyncio.sleep(max(0,next_at-time.monotonic()))
+            try:
+                item = await asyncio.wait_for(self.frame_queue.get(),timeout=.25)
+            except asyncio.TimeoutError:
+                continue
+            frame,received,session,rtp = item
+            if session != self.session_id or time.monotonic()-received > .25:
+                self.counts['stale_dropped'] += 1
+                continue
+            cycle_start = time.monotonic()
+            result,jpeg = await loop.run_in_executor(self.executor,self.detector.process,frame,session,received)
+            masks = result.pop('_masks', None)
+            # Frame-sync messages are sent with the NEXT frame. Never attach the
+            # most recent model just because a mapping for this frame is missing.
+            until = min(received+.20,time.monotonic()+.08)
+            while time.monotonic() < until:
+                fid = self.sync.frame_id(rtp,time.monotonic())
+                if fid is not None and self.history.associated(fid,time.monotonic())['model_frame_id_exact']:
+                    break
+                await asyncio.sleep(.005)
+            now = time.monotonic()
+            next_at = cycle_start+1/self.args.max_fps
+            if session != self.session_id or now-received > .5:
+                self.counts['stale_dropped'] += 1
+                continue
+            if not self.limits_ok():
+                return
+            fid = self.sync.frame_id(rtp,now)
+            context = self.history.associated(fid,now)
+            record = {'type':'frame','index':self.counts['processed'],'session':session,
+                      'route_id':self.route_id,
+                      'source_segment_index':self.source_segment_index,
+                      'received_monotonic_s':received,'received_elapsed_s':received-self.started,
+                      'receive_to_result_ms':(now-received)*1000,
+                      'source_frame_id':fid,'rtp_timestamp':rtp,
+                      'source_timestamp_eof_ns':context.get('roadCameraState',{}).get('value',{}).get('timestampEof'),
+                      'camera_to_result_ms':None,'context':context,**result}
+            record['preview_time_s'] = record['index']/self.args.max_fps
+            if self.recorder:
+                record['review_reasons'] = self.recorder.observe(record.copy(),jpeg,masks)
+            else:
+                record['jpeg_offset'],record['jpeg_length'] = self.preview.tell(),len(jpeg)
+                self.preview.write(jpeg)
+                self.preview.flush()
+                self.disk_bytes += len(jpeg)
+            if not self.recorder:
+                self.write(record)
+            self.counts['processed'] += 1
+            self.counts['mapped_frames'] += fid is not None
+            self.counts['exact_model_matches'] += context['model_frame_id_exact']
+            self.processing.append(result['processing_ms'])
+            self.local_latency.append(record['receive_to_result_ms'])
+            self.last_result_at = now
+            self.transition('receiving')
+
+    async def runtime(self, http):
+        async with http.get(self.args.endpoint+'/api/vision_test/status',
+                            timeout=aiohttp.ClientTimeout(total=4)) as response:
+            response.raise_for_status()
+            data = await response.json()
+        device = data.get('device',{})
+        self.route_id = None
+        self.source_segment_index = None
+        try:
+            async with http.get(self.args.endpoint+'/api/sidevision/review_status', timeout=aiohttp.ClientTimeout(total=1)) as response:
+                if response.status == 200:
+                    review = await response.json()
+                    if review.get('schema')=='sidevision-review-status-v1' and review.get('is_onroad'):
+                        self.route_id = review.get('route_id')
+                        self.source_segment_index = review.get('active_segment')
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            pass  # Older Carrot remains usable; unknown routes cannot be split for training.
+        return device.get('is_onroad') in (True,1), device.get('carrot_vision_enabled') in (True,1)
+
+    async def metadata(self, http, session):
+        while session == self.session_id and not self.stop.is_set():
+            try:
+                url = self.args.endpoint.replace('http://','ws://').replace('https://','wss://')
+                async with http.ws_connect(url+'/ws/compact_state',
+                                           params={'services':','.join(SERVICES)},
+                                           heartbeat=10,max_msg_size=1024*1024) as ws:
+                    self.history = StateHistory()
+                    hello = False
+                    async for message in ws:
+                        if session != self.session_id or self.stop.is_set():
+                            return
+                        if message.type == aiohttp.WSMsgType.TEXT:
+                            hello_data = json.loads(message.data)
+                            if hello_data.get('mode') != 'carrot-state-v1':
+                                raise ValueError('Unsupported compact-state hello')
+                            hello = True
+                        elif message.type == aiohttp.WSMsgType.BINARY and hello:
+                            for name,sequence,value in decode_compact(message.data):
+                                self.history.update(name,sequence,value,time.monotonic())
+                        elif message.type in (aiohttp.WSMsgType.ERROR,aiohttp.WSMsgType.CLOSE):
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.counts['metadata_errors'] += 1
+                self.write({'type':'metadata_error','error':str(error)[:250]})
+            self.history = StateHistory()
+            await asyncio.sleep(1)
+
+    async def connection(self, http):
+        import aiortc
+        from aiortc import RTCPeerConnection, RTCConfiguration, RTCSessionDescription, RTCBundlePolicy
+        if aiortc.__version__ != '1.15.0':
+            raise RuntimeError('Frame timestamp adapter requires tested aiortc 1.15.0')
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[],bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+        session = uuid.uuid4().hex
+        self.session_id = session
+        self.history,self.sync = StateHistory(),FrameSync()
+        self.last_frame_at,self.last_result_at = None,None
+        tasks = []
+        transceiver = pc.addTransceiver('video',direction='recvonly')
+        channel = pc.createDataChannel('data',ordered=False,maxRetransmits=0)
+        channel.on('message',lambda packet:self.sync.add(packet,time.monotonic()) if self.session_id == session else None)
+        codecs = [c for c in transceiver.receiver.getCapabilities('video').codecs if c.mimeType.lower() == 'video/h264']
+        transceiver.setCodecPreferences(codecs)
+
+        async def drain(track):
+            while session == self.session_id and not self.stop.is_set():
+                frame = await track.recv()
+                now = time.monotonic()
+                timestamp = rtp_timestamp(transceiver.receiver,frame)
+                self.last_frame_at = now
+                self.counts['received'] += 1
+                if self.frame_queue.full():
+                    self.frame_queue.get_nowait()
+                    self.counts['queue_dropped'] += 1
+                self.frame_queue.put_nowait((frame,now,session,timestamp))
+
+        @pc.on('track')
+        def on_track(track):
+            if track.kind == 'video':
+                tasks.append(asyncio.create_task(drain(track)))
+
+        try:
+            self.transition('connecting')
+            offer = await pc.createOffer()
+            await asyncio.wait_for(pc.setLocalDescription(offer),timeout=8)
+            body = {'sdp':pc.localDescription.sdp,'cameras':['road'],
+                    'bridge_services_in':[],'bridge_services_out':[],
+                    'client_id':'sidevision-observer','device_id':'sidevision-jetson',
+                    'tab_id':'observer','attempt_id':session,'takeover':False,'carrot_state':True}
+            self.counts['stream_requests'] += 1
+            async with http.post(self.args.endpoint+'/stream',json=body,
+                                 timeout=aiohttp.ClientTimeout(total=15)) as response:
+                if response.status == 409:
+                    self.transition('stream_busy','Another Carrot Vision viewer owns the stream')
+                    return
+                response.raise_for_status()
+                answer = await response.json()
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=answer['sdp'],type=answer.get('type','answer')))
+            tasks.append(asyncio.create_task(self.metadata(http,session)))
+            self.transition('camera_waiting')
+            connected_at = time.monotonic()
+            runtime_at = connected_at+2
+            counted = False
+            while not self.stop.is_set():
+                await asyncio.sleep(.1)
+                if self.stop.is_set():
+                    return
+                now = time.monotonic()
+                if pc.connectionState == 'connected' and not counted:
+                    counted = True
+                    self.counts['connected_sessions'] += 1
+                    self.counts['reconnections'] = max(0,self.counts['connected_sessions']-1)
+                if pc.connectionState in ('failed','closed'):
+                    raise ConnectionError('Video peer disconnected')
+                for task in tasks:
+                    if task.done():
+                        task.result()
+                        raise ConnectionError('Video or metadata receiver stopped')
+                if self.last_frame_at is None and now-connected_at > 8:
+                    raise TimeoutError('No camera frames after negotiation')
+                if self.last_frame_at is not None and now-self.last_frame_at > .5:
+                    self.transition('camera_waiting','Video is stale; previous detections invalidated')
+                    if now-self.last_frame_at > 3:
+                        raise TimeoutError('Camera stalled')
+                if now >= runtime_at:
+                    onroad,enabled = await self.runtime(http)
+                    runtime_at = now+2
+                    if not onroad or not enabled:
+                        self.transition('camera_waiting','Comma offroad or Carrot Vision disabled')
+                        return
+        finally:
+            self.session_id = None
+            self.last_result_at = None
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+            await pc.close()
+            while not self.frame_queue.empty():
+                self.frame_queue.get_nowait()
+            self.history,self.sync = StateHistory(),FrameSync()
+            self.status()
+
+    async def connect_loop(self):
+        async with aiohttp.ClientSession() as http:
+            while not self.stop.is_set():
+                try:
+                    onroad,enabled = await self.runtime(http)
+                    if not onroad:
+                        self.transition('camera_waiting','Comma is offroad; no stream requested')
+                    elif not enabled:
+                        self.transition('vision_disabled','Carrot Vision is disabled')
+                    else:
+                        await self.connection(http)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    self.transition('connection_waiting',str(error))
+                try:
+                    await asyncio.wait_for(self.stop.wait(),timeout=3)
+                except asyncio.TimeoutError:
+                    pass
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        for name in (signal.SIGINT,signal.SIGTERM):
+            with suppress(NotImplementedError):
+                loop.add_signal_handler(name,self.stop.set)
+        tasks = [asyncio.create_task(self.consume()),asyncio.create_task(self.connect_loop())]
+        failed = None
+        try:
+            while not self.stop.is_set() and time.monotonic()-self.started < self.args.duration:
+                await asyncio.sleep(.25)
+                if self.stop.is_set():
+                    break
+                for task in tasks:
+                    if task.done():
+                        task.result()
+                        raise RuntimeError('Observer task stopped unexpectedly')
+                if not self.limits_ok():
+                    break
+                self.status()
+        except Exception as error:
+            failed = str(error)
+            self.transition('failed',failed)
+        finally:
+            self.stop.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+            # Wait for any in-flight CUDA work before closing its buffers.
+            await loop.run_in_executor(self.executor,self.detector.close)
+            self.executor.shutdown(wait=True)
+            if self.recorder:
+                self.recorder.close()
+            previous = self.state
+            if not failed and previous != 'storage_limit':
+                self.transition('stopped')
+            self.stream.close()
+            self.preview.close()
+            summary = {**self.meta,'counts':self.counts,'state_counts':self.state_counts,
+                       'last_active_state':previous,'error':failed,
+                       'elapsed_s':time.monotonic()-self.started,
+                       'processing':timing_summary(self.processing),
+                       'receive_to_result':timing_summary(self.local_latency)}
+            atomic_json(self.args.output/'summary.json',summary)
+            self.status()
+            print(json.dumps(summary,ensure_ascii=False),flush=True)
+        if failed:
+            raise RuntimeError(failed)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--endpoint',default='http://192.168.60.1:7000')
+    p.add_argument('--engine',type=Path,required=True)
+    p.add_argument('--metadata',type=Path,required=True)
+    p.add_argument('--profile',type=Path,required=True)
+    p.add_argument('--road-engine',type=Path,help='Optional verified YOLOP segmentation engine')
+    p.add_argument('--review-spool',type=Path,help='Save bounded candidate clips instead of full-session JPEGs')
+    p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--duration',type=float,default=1800,help='Total session wall time including waiting')
+    p.add_argument('--max-fps',type=float,default=10)
+    p.add_argument('--max-mb',type=int,default=512)
+    p.add_argument('--reserve-mb',type=int,default=2048)
+    p.add_argument('--simulation',action='store_true',help='Label fixture tests; never enables a real camera')
+    p.add_argument('--rtc-debug',action='store_true',help='Record WebRTC diagnostics; may include LAN addresses')
+    return p
+
+
+def main():
+    args = parser().parse_args()
+    if args.rtc_debug:
+        logging.basicConfig(level=logging.DEBUG)
+    args.endpoint = args.endpoint.rstrip('/')
+    u = urlsplit(args.endpoint)
+    if u.scheme not in ('http','https') or not u.hostname or u.username or u.path:
+        raise ValueError('Endpoint must be an HTTP(S) origin without credentials or a path')
+    if not 1 <= args.max_fps <= 20 or not 1 <= args.duration <= 3600:
+        raise ValueError('Use 1..20 fps and 1..3600 seconds')
+    if not 1 <= args.max_mb <= 2048 or args.reserve_mb < 1024:
+        raise ValueError('Recording limit 1..2048 MiB; keep at least 1024 MiB free')
+    asyncio.run(Observer(args).run())
+
+
+if __name__ == '__main__':
+    main()

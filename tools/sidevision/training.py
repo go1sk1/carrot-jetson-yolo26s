@@ -1,4 +1,4 @@
-"""Reproducible, opt-in fine tuning after dataset export; never deploys a model."""
+"""Fine tuning, validation and local next-analysis model selection; no vehicle deployment."""
 import json
 import shutil
 import time
@@ -34,10 +34,13 @@ def inspect_dataset(directory, expected_split, allow_empty_labels=False):
             raise ValueError(f'원본 정답 JSON과 이미지/라벨 파일이 일치하지 않습니다: {name}')
         pairs.append((image, label))
     return {'directory': directory, 'document': doc, 'pairs': pairs,
-            'source_hashes': {item['sha256'] for item in doc['inputs']}}
+            'source_hashes': {item['sha256'] for item in doc['inputs']},
+            'route_ids': {doc['route_id']} if doc.get('route_id') else set()}
 
 
 def check_separation(train, val):
+    if train.get('route_ids',set()) & val.get('route_ids',set()):
+        raise ValueError('학습과 검증에 같은 주행의 다른 구간이 들어 있습니다.')
     if train['source_hashes'] & val['source_hashes']:
         raise ValueError('학습과 검증에 같은 원본이 들어 있습니다. 별도 주행 자료를 선택하세요.')
     training_images = {sha256(image) for image, _ in train['pairs']}
@@ -80,6 +83,11 @@ def train_model(config):
     state('preparing')
     lease=None
     try:
+        from .profile import load_profile, resolve_model, activate
+        profile_path = config.get('profile_path')
+        active = load_profile(profile_path)['active_model']
+        expected_active_sha = active['sha256'] if active else None
+        comparison_model = resolve_model('auto', profile_path)[0] if active else None
         corpus_summary = None
         previous=None
         corpus_root = Path(config.get('corpus_root',Path(__file__).resolve().parents[2]/'sidevision-data/training-library'))
@@ -97,6 +105,9 @@ def train_model(config):
             if not train['pairs']:
                 result={'state':'unchanged','model':previous['model'] if previous else None,'corpus':corpus_summary,
                         'note':'새로 추가되거나 정답이 바뀐 프레임이 없어 학습을 건너뛰었습니다.'}
+                if previous and not active and config.get('auto_apply', True):
+                    result['activation'] = activate(previous, profile_path, expected_active_sha)
+                    result['note'] += ' ' + result['activation']['note']
                 (output/'training-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
                 state('unchanged',model=result['model'],corpus=corpus_summary,note=result['note'])
                 return result
@@ -127,9 +138,10 @@ def train_model(config):
         configure_runtime()
         from ultralytics import YOLO
         previous_metrics=None
-        if previous:
-            state('baseline_validation',model=str(base_model))
-            baseline=YOLO(str(base_model))
+        if base_model:
+            comparison_model = comparison_model or str(base_model)
+            state('baseline_validation',model=comparison_model)
+            baseline=YOLO(comparison_model)
             baseline.add_callback('on_val_batch_start',lambda _:cancelled())
             measured=baseline.val(data=str(data_file),split='val',imgsz=config['imgsz'],batch=config['batch'],
                 device=str(config['device']),workers=0,plots=False,project=str(output),name='previous-validation',rect=False,half=False)
@@ -165,16 +177,23 @@ def train_model(config):
                   'corpus':corpus_summary, 'training_frames':len(train['pairs']),
                   'training_mode':'incremental_new_or_changed' if cumulative else 'current_export_from_base',
                   'previous_metrics':previous_metrics,
+                  'comparison_model':comparison_model,
                   'metrics':{str(k):float(v) for k,v in metrics.results_dict.items()},
                   'validation_is_independent_final_test':False, 'deployed':False,
                   'note':'검증 세트 성적이며 기존 모델 대비 개선을 보증하지 않습니다. 별도 최종 시험으로 비교하세요.'}
         result['metric_changes']={k:result['metrics'][k]-v for k,v in (previous_metrics or {}).items() if k in result['metrics']}
         result['validation_regressed']=result['metric_changes'].get('metrics/mAP50-95(B)',0)<0
-        (output/'training-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
+        from .profile import adoption_decision
+        result['continuation_accepted'], result['continuation_note'] = adoption_decision(result)
         if cumulative:
             library=Corpus(corpus_root)
             try:library.record_result(output,result,train)
             finally:library.close()
+        if config.get('auto_apply', True):
+            result['activation'] = activate(result, profile_path, expected_active_sha)
+        else:
+            result['activation'] = {'applied':False, 'note':'자동 적용이 꺼져 있습니다.'}
+        (output/'training-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         state('complete', **result)
         return result
     except TrainingCancelled as exc:

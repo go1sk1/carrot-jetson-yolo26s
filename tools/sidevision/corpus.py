@@ -26,6 +26,7 @@ class Corpus:
             CREATE TABLE IF NOT EXISTS revisions (id INTEGER PRIMARY KEY, created REAL, source TEXT, document TEXT, changes TEXT);
             CREATE TABLE IF NOT EXISTS experiments (id INTEGER PRIMARY KEY, created REAL, output TEXT, result TEXT);
             CREATE TABLE IF NOT EXISTS trained (source TEXT, frame INTEGER, image TEXT, label TEXT, PRIMARY KEY(source,frame));
+            CREATE TABLE IF NOT EXISTS source_routes (source TEXT PRIMARY KEY, route TEXT NOT NULL);
         ''')
 
     def close(self):self.db.close()
@@ -61,13 +62,20 @@ class Corpus:
             existing_images={r[0] for r in self.db.execute('SELECT image FROM samples')}
             held_sources={r[0] for r in self.db.execute("SELECT hash FROM heldout WHERE kind='source'")}
             held_images={r[0] for r in self.db.execute("SELECT hash FROM heldout WHERE kind='image'")}
+            prior_routes={r[0] for r in self.db.execute('SELECT route FROM source_routes')}
+            held_routes={r[0] for r in self.db.execute("SELECT hash FROM heldout WHERE kind='route'")}
+            train_routes=train.get('route_ids',set());val_routes=val.get('route_ids',set())
+            if (prior_routes|train_routes)&val_routes or train_routes&held_routes:
+                raise ValueError('동일 주행의 다른 구간을 학습과 검증 양쪽에 사용할 수 없습니다.')
             if (prior_hashes|train['source_hashes'])&val['source_hashes'] or (existing_images|new_images)&val_images:
                 raise ValueError('검증 자료가 과거 또는 현재 학습 자료와 겹칩니다. 별도 검증 자료를 선택하세요.')
             if train['source_hashes']&held_sources or new_images&held_images:
                 raise ValueError('이 자료는 이전에 검증용으로 사용되어 학습 누적에 추가할 수 없습니다.')
             self.db.executemany('INSERT OR IGNORE INTO heldout VALUES (?,?)',
-                [('source',h) for h in val['source_hashes']]+[('image',h) for h in val_images])
+                [('source',h) for h in val['source_hashes']]+[('image',h) for h in val_images]+[('route',r) for r in val_routes])
             self.db.execute('INSERT OR IGNORE INTO sources VALUES (?,?)',(key,json.dumps(sorted(train['source_hashes']))))
+            if len(train_routes)>1:raise ValueError('한 원본에 여러 주행 식별자가 있습니다.')
+            for route in train_routes:self.db.execute('INSERT OR REPLACE INTO source_routes VALUES (?,?)',(key,route))
             for index in excluded:
                 changes['excluded']+=self.db.execute('DELETE FROM samples WHERE source=? AND frame=?',(key,index)).rowcount
             for frame,(image,label) in zip(frames,train['pairs']):
@@ -91,18 +99,21 @@ class Corpus:
         return {'frames':count,'sources':sources,'revisions':revisions}
 
     def latest_model(self):
-        row=self.db.execute('SELECT result FROM experiments ORDER BY id DESC LIMIT 1').fetchone()
-        if not row:return None
-        result=json.loads(row[0]);model=Path(result['model'])
-        if not model.is_file() or sha256(model)!=result['sha256']:
-            raise ValueError('이전 학습 모델이 없거나 변경되었습니다. 모델 파일을 원래 위치에 복구하세요.')
-        return result
+        for (raw,) in self.db.execute('SELECT result FROM experiments ORDER BY id DESC'):
+            result=json.loads(raw)
+            if result.get('continuation_accepted') is False or result.get('validation_regressed') is True:
+                continue
+            model=Path(result['model'])
+            if not model.is_file() or sha256(model)!=result['sha256']:
+                raise ValueError('이전 학습 모델이 없거나 변경되었습니다. 모델 파일을 원래 위치에 복구하세요.')
+            return result
+        return None
 
     def record_result(self, output, result, snapshot=None):
         with self.db:
             self.db.execute('INSERT INTO experiments(created,output,result) VALUES (?,?,?)',
                 (time.time(),str(output),json.dumps(result,ensure_ascii=False)))
-            if snapshot is not None:
+            if snapshot is not None and result.get('continuation_accepted', True) and not result.get('validation_regressed', False):
                 self.db.executemany('INSERT OR REPLACE INTO trained VALUES (?,?,?,?)',snapshot['sample_keys'])
 
     def snapshot(self, pending_only=False):
@@ -112,6 +123,7 @@ class Corpus:
             rows=list(self.db.execute('SELECT source,frame,image,label,annotation FROM samples ORDER BY source,frame'))
             hashes={key:json.loads(values) for key,values in self.db.execute('SELECT key,hashes FROM sources')}
             trained={(s,f):(i,l) for s,f,i,l in self.db.execute('SELECT source,frame,image,label FROM trained')}
+            routes=dict(self.db.execute('SELECT source,route FROM source_routes'))
         if pending_only:
             rows=[r for r in rows if trained.get((r[0],r[1]))!=(r[2],r[3])]
         pairs=[];frames=[];names=[];source_hashes=set()
@@ -123,6 +135,7 @@ class Corpus:
             source_hashes.update(hashes[source])
         if not pending_only and (not frames or not any(f['boxes'] for f in frames)):raise ValueError('누적 학습 자료에 물체 정답이 없습니다.')
         return {'directory':self.root,'pairs':pairs,'names':names,'document':{'frames':frames},'source_hashes':source_hashes,
+                'route_ids':{routes[s] for s,_,_,_,_ in rows if s in routes},
                 'sample_keys':[(s,f,i,l) for s,f,i,l,_ in rows]}
 
 

@@ -13,6 +13,18 @@ def dataset(source, image, label='label1', origin='user_edited', index=0):
 
 
 class CorpusTest(unittest.TestCase):
+    def test_heldout_route_blocks_different_segment(self):
+        val={**self.val,'route_ids':{'drive-val'}}
+        self.library.merge({**dataset('source-a','image-a'),'route_ids':{'drive-train'}},val)
+        with self.assertRaises(ValueError):
+            self.library.merge({**dataset('source-b','image-b'),'route_ids':{'drive-val'}},val)
+    def test_rejected_model_does_not_consume_pending_examples(self):
+        self.library.merge(dataset('source-a','image-a'),self.val)
+        snapshot=self.library.snapshot(pending_only=True)
+        self.library.record_result('rejected',{'model':'absent','continuation_accepted':False},snapshot)
+        self.assertIsNone(self.library.latest_model())
+        self.assertEqual(len(self.library.snapshot(pending_only=True)['pairs']),1)
+
     def setUp(self):
         db=sqlite3.connect(':memory:')
         with patch('pathlib.Path.mkdir'),patch('tools.sidevision.corpus.sqlite3.connect',return_value=db):

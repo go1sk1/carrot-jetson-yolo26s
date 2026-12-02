@@ -17,7 +17,8 @@ def main():
     run = sub.add_parser('analyze', help='영상 또는 이미지 폴더 분석')
     run.add_argument('source', type=Path)
     run.add_argument('--output', type=Path, required=True, help='새 결과 폴더 (기존 폴더 덮어쓰기 금지)')
-    run.add_argument('--model', default='yolo26s.pt', help='공식 모델 이름 또는 로컬 .pt/.engine')
+    run.add_argument('--model', default='auto', help='auto=현재 적용 모델, 또는 로컬 .pt/.engine')
+    run.add_argument('--profile', type=Path, help='공통 규칙/적용 모델 JSON (생략 시 PC 기본 프로필)')
     run.add_argument('--device', default='cpu', help='PC 기능 시험: cpu / Jetson: 0')
     run.add_argument('--imgsz', type=int, default=640)
     run.add_argument('--conf', type=float, default=.25)
@@ -26,6 +27,7 @@ def main():
     run.add_argument('--fps', type=float, default=0, help='영상 FPS 누락 시 또는 이미지 슬라이드 FPS')
     run.add_argument('--classes', default='0,1,2,3,5,7', help='COCO: 사람,자전거,차,오토바이,버스,트럭')
     run.add_argument('--live-preview', action='store_true', help='GUI용 분석 프레임 미리보기 전송')
+    run.add_argument('--road', action='store_true', help='YOLOP 도로·차선 수정 초안도 저장')
     sub.add_parser('ui', help='파일 선택 창 열기')
     refresh = sub.add_parser('refresh-report', help='재분석 없이 완료 보고서 화면 갱신')
     refresh.add_argument('directory', type=Path)
@@ -36,6 +38,9 @@ def main():
     dataset.add_argument('--split', choices=['train', 'val', 'test'], default='train')
     training = sub.add_parser('train', help='학습 작업 JSON으로 YOLO26s 추가 학습')
     training.add_argument('config', type=Path)
+    bundle = sub.add_parser('export-bundle', help='현재 적용 모델과 모든 공통 규칙을 Jetson 이전용 ZIP으로 저장')
+    bundle.add_argument('destination', type=Path)
+    bundle.add_argument('--profile', type=Path)
     export = sub.add_parser('export', help='실제 Jetson에서 TensorRT FP16 엔진 생성')
     export.add_argument('--model', default='yolo26s.pt')
     export.add_argument('--imgsz', type=int, default=640)
@@ -61,6 +66,9 @@ def main():
             p.error('stride>=1, max-frames>=0, imgsz>=32, 0<conf<1, fps>=0 필요')
         from .runner import analyze
         analyze(args)
+    elif args.command == 'export-bundle':
+        from .profile import export_bundle
+        print(export_bundle(args.destination, args.profile))
     elif args.command == 'export':
         # No automatic JetPack/PyTorch upgrades. Engines must be built on the target.
         import platform
