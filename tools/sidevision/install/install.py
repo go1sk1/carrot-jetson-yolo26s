@@ -46,7 +46,7 @@ def install(source):
     if shutil.disk_usage(ROOT.parent).free < 6*1024**3:raise RuntimeError('설치를 위해 데이터 SSD 여유 공간 6GiB 이상이 필요합니다.')
     if not Path('/usr/src/tensorrt/bin/trtexec').is_file():raise RuntimeError('JetPack TensorRT trtexec가 없습니다.')
     missing=[]
-    for package in ('python3-venv','udisks2','ntfs-3g','dosfstools'):
+    for package in ('python3-venv','udisks2','ntfs-3g','dosfstools','psmisc'):
         check=subprocess.run(['dpkg-query','-W','-f=${Status}',package],capture_output=True,text=True)
         if check.returncode or 'install ok installed' not in check.stdout:missing.append(package)
     if missing:

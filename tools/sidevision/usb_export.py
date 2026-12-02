@@ -11,6 +11,7 @@ import time
 from .core import immutable_digest as sha256
 from .learning_events import read_event, write_json
 from .rlog_capture import packages, validate_package
+from .spool_lock import spool_lock
 
 
 def usb_volumes(tree):
@@ -46,6 +47,12 @@ def safe_directory(root, parts):
 
 
 def export_to(spool, mount, device_id='jetson'):
+    with spool_lock(spool,exclusive=True) as locked:
+        if not locked:return {'copied':0,'destination':str(mount),'state':'waiting','reason':'로그 또는 Drive 작업이 끝나면 다시 시도합니다.'}
+        return _export_locked(spool,mount,device_id)
+
+
+def _export_locked(spool, mount, device_id='jetson'):
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',device_id):raise ValueError('Invalid device label')
     destination=safe_directory(mount,[])
     completed=0
@@ -81,7 +88,9 @@ def export_to(spool, mount, device_id='jetson'):
                     'log_kind':package.get('log_kind','received candidate frames')},out)
                 out.flush();os.fsync(out.fileno())
         completed+=1
-    return {'copied':completed,'destination':str(destination)}
+    from .usb_retention import retire_verified
+    retirement=retire_verified(spool,destination)
+    return {'copied':completed,'destination':str(destination),**retirement}
 
 
 def scan(spool, device_id, auto_mount=False):

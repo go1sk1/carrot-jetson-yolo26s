@@ -164,7 +164,10 @@ class EventRecorder:
             samples,self.pending=self.pending,None
             if self.future is not None:
                 self.state['skipped']+=1;return
-            used=sum(p.stat().st_size for p in self.spool.glob('*.zip'))
+            used=0
+            for p in self.spool.glob('*.zip'):
+                try:used+=p.stat().st_size
+                except FileNotFoundError:pass  # A verified USB transfer retired it.
             estimated=sum(len(s[1])+s[0]['width']*s[0]['height']*2+8192 for s in samples)
             if used+estimated > self.max_mb*1024**2 or shutil.disk_usage(self.spool).free-estimated < self.reserve_mb*1024**2:
                 self.state.update(state='storage_limit',skipped=self.state['skipped']+1);return

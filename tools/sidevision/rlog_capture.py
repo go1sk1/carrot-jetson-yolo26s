@@ -12,6 +12,7 @@ import urllib.request
 import zipfile
 from .core import immutable_digest as sha256
 from .learning_events import read_event, write_json
+from .spool_lock import spool_lock
 
 SCHEMA='sidevision-rlogs-v1'
 MAX_BYTES=512*1024**2
@@ -129,9 +130,20 @@ def capture(event, spool, endpoint):
 
 
 def scan(spool, endpoint):
+    with spool_lock(spool) as locked:
+        if not locked:return []
+        return _scan_locked(spool,endpoint)
+
+
+def _scan_locked(spool, endpoint):
     spool=Path(spool);results=[]
     for event in sorted(spool.glob('*.zip')):
-        try:result=capture(event,spool,endpoint)
+        try:
+            record=spool/'usb-retirements'/(sha256(event)+'.json')
+            retired=json.loads(record.read_text()) if record.is_file() else {}
+            if retired.get('usb_verified') is True and retired.get('event_sha256')==sha256(event):
+                result={'state':'usb_archived','reason':'검증된 USB 복사본이 있어 젯슨 자료 정리 중입니다.'}
+            else:result=capture(event,spool,endpoint)
         except Exception as exc:result={'state':'waiting','reason':str(exc)[:250]}
         results.append({'event':event.name,**result})
     write_json(spool/'rlog-status.json',{'checked_utc_s':time.time(),'events':results})
