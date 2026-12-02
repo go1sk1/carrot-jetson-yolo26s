@@ -59,12 +59,21 @@ if ($Stage -eq 'Install') {
     if ($LASTEXITCODE -ne 0) {throw 'Installation failed; transferred evidence retained'}
     Write-Host '설치 완료. 수집 서비스는 아직 시작하지 않았습니다.'
 } elseif ($Stage -eq 'Start') {
-    & ssh @sshOptions -t $sshTarget "set -e; sudo systemctl enable --now sidevision-review-observer.service sidevision-review-usb.service sidevision-review-rlogs.service; if test -f /etc/systemd/system/sidevision-review-drive.service; then sudo systemctl enable --now sidevision-review-drive.service; fi"
+    & ssh @sshOptions -t $sshTarget "cd '$destination' && sudo python3 -B -m tools.sidevision.boot start"
 } elseif ($Stage -eq 'Stop') {
-    & ssh @sshOptions -t $sshTarget "set -e; sudo systemctl disable --now sidevision-review-observer.service sidevision-review-usb.service sidevision-review-rlogs.service; if test -f /etc/systemd/system/sidevision-review-drive.service; then sudo systemctl disable --now sidevision-review-drive.service; fi"
+    & ssh @sshOptions -t $sshTarget "cd '$destination' && sudo python3 -B -m tools.sidevision.boot stop"
 } elseif ($Stage -eq 'Wifi') {
     & ssh @sshOptions -t $sshTarget "cd '$destination' && sudo python3 -B -m tools.sidevision.device_setup wifi"
 } else {
-    & ssh @sshOptions $sshTarget "systemctl is-active sidevision-review-observer.service sidevision-review-usb.service sidevision-review-rlogs.service sidevision-review-drive.service; cat '$destination/candidates/recorder-status.json' '$destination/candidates/rlog-status.json' '$destination/candidates/usb-status.json' '$destination/candidates/cloud-status.json' 2>/dev/null"
+    # Drive is optional, and recorder status appears after the first frame.
+    # Missing optional reports must not turn a healthy installation into an error.
+    $statusCommand=@'
+systemctl show sidevision-review-observer.service sidevision-review-usb.service sidevision-review-rlogs.service sidevision-review-drive.service -p Id -p ActiveState -p NRestarts
+for report in /run/carrot-data/sidevision-learning/candidates/*-status.json; do
+    if [ -f "$report" ]; then cat "$report"; fi
+done
+systemctl is-active --quiet sidevision-review-observer.service sidevision-review-usb.service sidevision-review-rlogs.service
+'@
+    & ssh @sshOptions $sshTarget $statusCommand
 }
 if ($LASTEXITCODE -ne 0) {throw '작업 결과를 확인하세요.'}

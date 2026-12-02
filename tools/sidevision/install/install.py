@@ -46,10 +46,13 @@ def install(source):
     if shutil.disk_usage(ROOT.parent).free < 6*1024**3:raise RuntimeError('설치를 위해 데이터 SSD 여유 공간 6GiB 이상이 필요합니다.')
     if not Path('/usr/src/tensorrt/bin/trtexec').is_file():raise RuntimeError('JetPack TensorRT trtexec가 없습니다.')
     missing=[]
-    for package in ('python3-venv','udisks2','ntfs-3g','dosfstools','exfatprogs'):
+    for package in ('python3-venv','udisks2','ntfs-3g','dosfstools'):
         check=subprocess.run(['dpkg-query','-W','-f=${Status}',package],capture_output=True,text=True)
         if check.returncode or 'install ok installed' not in check.stdout:missing.append(package)
     if missing:
+        options=subprocess.check_output(['findmnt','-n','-o','OPTIONS','--target','/'],text=True).strip().split(',')
+        if 'ro' in options:
+            raise RuntimeError('읽기 전용 이미지에 필수 패키지가 없습니다: '+', '.join(missing)+'. 시스템 패키지를 변경하지 않고 중단합니다.')
         run('apt-get','update');run('apt-get','install','-y',*missing)
     ROOT.mkdir(mode=0o755,exist_ok=resume)
     for name in manifest['files']:
@@ -86,12 +89,15 @@ def install(source):
         'sidevision-review-rlogs':('jetlink',f'{py} -B -m tools.sidevision.rlog_capture --spool {ROOT}/candidates'),
     }
     if token.is_file() and settings.is_file():units['sidevision-review-drive']=('jetlink',f'{py} -B -m tools.sidevision.cloud_queue upload --watch --config {ROOT}/private/cloud-settings.json --directory {ROOT}/candidates')
+    (ROOT/'systemd').mkdir(exist_ok=True)
     for name,(user,command) in units.items():
-        unit=Path('/etc/systemd/system')/(name+'.service')
+        unit=ROOT/'systemd'/(name+'.service')
         if unit.exists() and not resume:raise FileExistsError('기존 서비스 보호: '+str(unit))
         unit.write_text(f'[Unit]\nDescription=Sidevision review-only collector\nAfter=network-online.target\nRequiresMountsFor={ROOT}\n\n[Service]\nUser={user}\nWorkingDirectory={ROOT}\nEnvironment=PYTHONDONTWRITEBYTECODE=1\nExecStart={command}\nRestart=always\nRestartSec=15\nNice=10\nMemoryHigh=768M\nMemoryMax=1200M\nKillSignal=SIGINT\nTimeoutStopSec=60\n\n[Install]\nWantedBy=multi-user.target\n')
-    run('systemctl','daemon-reload')
+    from tools.sidevision.boot import persist_bootstrap,restore
+    persist_bootstrap()
     (ROOT/'install-state.json').write_text(json.dumps({'state':'complete','mode':'review-only','control_enabled':False}))
+    restore()
     # Installation prepares units only. User starts collection via separate step.
     print('설치 준비 완료. 03_수집시작.cmd 를 실행할 때만 수집 서비스를 시작합니다.')
 

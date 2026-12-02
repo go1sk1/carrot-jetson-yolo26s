@@ -17,6 +17,9 @@ def wifi():
     subprocess.run(['nmcli','--ask','device','wifi','connect',ssid,'name','sidevision-hotspot'],check=True)
     subprocess.run(['nmcli','connection','modify','sidevision-hotspot','connection.autoconnect','yes',
                     'connection.autoconnect-priority','20','ipv4.route-metric','600','ipv6.route-metric','600'],check=True)
+    persistence=Path('/usr/lib/carrot-jetlink-storage/protected_storage.py')
+    if persistence.is_file():
+        subprocess.run(['/usr/bin/python3',str(persistence),'save'],check=True)
     subprocess.run(['nmcli','networking','connectivity','check'],check=True)
     print('핫스팟이 켜져 있으면 자동 재연결합니다. 콤마 USB 연결은 별도로 유지됩니다.')
 
