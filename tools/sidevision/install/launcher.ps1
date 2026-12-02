@@ -1,4 +1,4 @@
-param([ValidateSet('Install','Drive','Start','Stop','Status','Wifi')][string]$Stage='Install')
+﻿param([ValidateSet('Install','Drive','Start','Stop','Status','Wifi')][string]$Stage='Install')
 $ErrorActionPreference='Stop'
 $packageRoot=Split-Path -Parent $PSScriptRoot
 $privateRoot=Join-Path $env:USERPROFILE '.config\sidevision'
