@@ -4,3 +4,4 @@ aiohttp==3.13.2
 av==17.0.0
 pyopenssl==25.3.0
 cryptography==46.0.7
+cuda-python==12.9.0
