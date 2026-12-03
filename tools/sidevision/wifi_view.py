@@ -50,7 +50,7 @@ class Preview:
         }
 
 
-def application(preview, status):
+def application(preview, status, installation_root=None):
     html = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
 
     @web.middleware
@@ -74,6 +74,9 @@ def application(preview, status):
     app = web.Application(middlewares=[headers], client_max_size=4096)
     app.router.add_get('/', page)
     app.router.add_get('/api/frame', snapshot)
+    if installation_root is not None:
+        from .app_update_ui import add_routes
+        add_routes(app, installation_root)
     return app
 
 
@@ -104,7 +107,7 @@ def main():
             try:
                 config = configured_port(settings_root(self.args))
                 status = lambda: {'state': self.state, 'session': self.session_id, 'simulation': self.args.simulation}
-                runner = web.AppRunner(application(self.wifi_preview, status),
+                runner = web.AppRunner(application(self.wifi_preview, status, settings_root(self.args)),
                                        access_log=None, shutdown_timeout=2)
                 await runner.setup()
                 await web.TCPSite(runner, '0.0.0.0', config['port']).start()

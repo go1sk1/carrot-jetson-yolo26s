@@ -1,0 +1,48 @@
+"""Read notifications and request fixed signed-update actions through a local worker."""
+import asyncio
+import ipaddress
+import json
+from pathlib import Path
+from aiohttp import web
+
+
+async def worker(root, message):
+    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(Path(root)/'app-updater/control.sock')), 3)
+    try:
+        writer.write(json.dumps(message).encode()+b'\n'); await writer.drain()
+        data = await asyncio.wait_for(reader.readline(), 5)
+        if len(data) > 16384: raise ValueError('Oversized update status')
+        result = json.loads(data)
+        if not result.get('ok'): raise ValueError(result.get('error', '업데이트 요청 실패'))
+        return result['result']
+    finally:
+        writer.close(); await writer.wait_closed()
+
+
+def same_origin(request):
+    # Mutations only from the direct-IP viewer page. Reject cross-site forms and
+    # DNS rebinding; viewing the camera still requires no password or code.
+    host = request.host
+    try:
+        ip = ipaddress.ip_address(host.rsplit(':', 1)[0])
+        local = ipaddress.ip_address(request.transport.get_extra_info('sockname')[0])
+    except (ValueError, TypeError, AttributeError): return False
+    return (ip == local and request.headers.get('Origin') == 'http://' + host
+            and request.content_type == 'application/json')
+
+
+def add_routes(app, root):
+    async def status(request):
+        try: return web.json_response(await worker(root, {'action': 'status'}))
+        except (OSError, asyncio.TimeoutError, ValueError):
+            return web.json_response({'installed': None, 'available': False, 'unavailable': True})
+    async def action(request):
+        if not same_origin(request): return web.json_response({'error': '이 화면의 버튼으로 요청하세요.'}, status=403)
+        data = await request.json()
+        if not isinstance(data, dict) or data.get('action') not in ('check', 'update', 'rollback') or set(data) - {'action', 'version'}:
+            return web.json_response({'error': '지원하지 않는 요청입니다.'}, status=400)
+        try: return web.json_response(await worker(root, data))
+        except (OSError, asyncio.TimeoutError, ValueError) as error:
+            return web.json_response({'error': str(error)}, status=503)
+    app.router.add_get('/api/update', status)
+    app.router.add_post('/api/update', action)
