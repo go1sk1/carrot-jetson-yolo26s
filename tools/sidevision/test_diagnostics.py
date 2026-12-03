@@ -40,6 +40,13 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertFalse(wanted_journal({'_SYSTEMD_UNIT':'unrelated.service','MESSAGE':'usb password data'}))
         self.assertFalse(wanted_journal({'_TRANSPORT':'kernel','MESSAGE':'audit: unrelated event'}))
 
+    def test_unexpected_kernel_errors_are_kept_without_collecting_app_logs(self):
+        entry={'_TRANSPORT':'kernel','PRIORITY':'3','MESSAGE':'tegra-i2c c240000.i2c: un-recovered arbitration lost'}
+        self.assertTrue(wanted_journal(entry))
+        self.assertFalse(wanted_journal(dict(entry,_TRANSPORT='journal',_SYSTEMD_UNIT='unrelated.service')))
+        self.assertFalse(wanted_journal(dict(entry,PRIORITY='6')))
+        self.assertFalse(wanted_journal(dict(entry,PRIORITY='invalid')))
+
     def test_ssd_records_survive_new_process_instance_and_boot_identity(self):
         self.store.journal({'MESSAGE':'disconnect','__CURSOR':'old','_BOOT_ID':'old-boot'},'old-boot')
         reopened=Store(self.ssd)

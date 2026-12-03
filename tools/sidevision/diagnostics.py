@@ -26,7 +26,7 @@ UNITS=('carrot-jetlink.service','sidevision-review-bootstrap.service','sidevisio
        'sidevision-review-diagnostics.service','sidevision-review-observer.service',
        'sidevision-review-usb.service','sidevision-review-rlogs.service','sidevision-review-drive.service')
 _states={}
-JOURNAL_SELECTION = 3
+JOURNAL_SELECTION = 4
 KERNEL_RE = re.compile(r'usb|xhci|xusb|dwc3|type.?c|over.?current|under.?voltage|brown.?out|thermal|throttl|out of memory|oom-kill|killed process|nvme.*(?:error|timeout|reset)|I/O error',re.I)
 
 
@@ -36,7 +36,14 @@ def wanted_journal(entry):
     message=entry.get('MESSAGE','')
     if isinstance(message,list):
         message=bytes(message).decode('utf-8',errors='replace')
-    return entry.get('_TRANSPORT')=='kernel' and bool(KERNEL_RE.search(str(message)))
+    if entry.get('_TRANSPORT')!='kernel':
+        return False
+    try:
+        kernel_error=0<=int(entry.get('PRIORITY',7))<=3
+    except (ValueError,TypeError):
+        kernel_error=False
+    # Retain unexpected hardware errors as well as known USB/power messages.
+    return kernel_error or bool(KERNEL_RE.search(str(message)))
 
 
 def clean(value):
