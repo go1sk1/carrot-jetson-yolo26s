@@ -85,6 +85,12 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(ValueError):app.stage(self.root,self.envelope(files),self.public)
         self.assertEqual(list((self.home/'releases').iterdir()),[])
 
+    def test_dependency_line_endings_and_comments_are_compatible(self):
+        (self.root/'tools/sidevision/requirements-live.txt').write_bytes(b'# local format\r\nfixed-dependencies\r\n')
+        with patch.object(app.subprocess,'run'):
+            result=app.stage(self.root,self.envelope(),self.public)
+        self.assertEqual(result['version'],'2026.12.03.1')
+
     def test_successful_activation_retains_previous(self):
         calls=[]
         with app.update_lock(self.root):

@@ -217,6 +217,9 @@ def stage(root, envelope, key=PUBLIC_KEY):
                     'import tools.sidevision.device_setup, tools.sidevision.wifi_view'],
                    cwd=temporary, check=True, timeout=30, capture_output=True)
     temporary.rename(target)
+    fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
     return body
 
 
