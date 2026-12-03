@@ -172,6 +172,19 @@ class Observer:
             self.meta['review_rules_sha256'] = sha256(Path(__file__).with_name('learning_events.py'))
             self.recorder = EventRecorder(args.review_spool, self.meta)
             atomic_json(args.output/'meta.json',self.meta)
+        self.shadow = None
+        self.shadow_error = None
+        self.shadow_log_at = 0
+        self.shadow_log_reason = None
+        if getattr(args, 'shadow_config', None):
+            try:
+                from .shadow_decision import ShadowDecision
+                self.shadow = ShadowDecision(args.shadow_config,args)
+                self.meta['shadow_decision'] = self.shadow.status()
+            except Exception as error:
+                self.shadow_error = str(error)[:250]
+                self.write({'type':'shadow_start_failed','reason':self.shadow_error})
+            atomic_json(args.output/'meta.json',self.meta)
         self.transition('starting')
 
     def transition(self, state, reason=''):
@@ -196,6 +209,7 @@ class Observer:
             'cooperative_prepared':self.detector.cooperative_prepared,
             'cooperative_prepare_error':self.preparation_error,
             'simulation':self.args.simulation,'result_fresh':valid,
+            'shadow_decision':self.shadow.status() if self.shadow else {'enabled':False,'reason':self.shadow_error},
             'last_result_age_ms':None if age is None else age*1000,
             'elapsed_s':now-self.started,'session':self.session_id,'counts':self.counts,
             'written_bytes':self.disk_bytes})
@@ -278,6 +292,26 @@ class Observer:
                       'source_timestamp_eof_ns':context.get('roadCameraState',{}).get('value',{}).get('timestampEof'),
                       'camera_to_result_ms':None,'context':context,**result}
             record['preview_time_s'] = record['index']/self.args.max_fps
+            if self.shadow:
+                from .shadow_decision import compact_result
+                record['shadow_decision'] = await self.shadow.evaluate(record,masks,self.executor)
+                # The bounded durable diagnostics service also exports to USB.
+                # Full frame context is retained in review clips, not journal spam.
+                reason = record['shadow_decision']['reason']
+                if time.monotonic() >= self.shadow_log_at or reason != self.shadow_log_reason:
+                    from .diagnostics import emit
+                    emit('shadow_decision',route_id=self.route_id,session=session,
+                         source_frame_id=fid,**compact_result(record['shadow_decision']))
+                    self.shadow_log_at = time.monotonic()+1
+                    self.shadow_log_reason = reason
+                now = time.monotonic()
+                record['receive_to_result_ms'] = (now-received)*1000
+                if session != self.session_id or now-received > .5:
+                    self.counts['stale_dropped'] += 1
+                    continue
+            elif self.shadow_error:
+                record['shadow_decision'] = {'available':False,'vehicle_control_enabled':False,
+                                            'reason':self.shadow_error}
             if self.recorder:
                 record['review_reasons'] = self.recorder.observe(record.copy(),jpeg,masks)
             else:
@@ -294,6 +328,13 @@ class Observer:
             self.local_latency.append(record['receive_to_result_ms'])
             self.last_result_at = now
             self.transition('receiving')
+            try:
+                self.publish_preview(record, jpeg)
+            except Exception:
+                logging.exception('Preview publication failed')
+
+    def publish_preview(self, record, jpeg):
+        """Optional latest-frame consumer, called after the observation is complete."""
 
     async def runtime(self, http):
         async with http.get(self.args.endpoint+'/api/vision_test/status',
@@ -492,6 +533,8 @@ class Observer:
 
     async def run(self):
         loop = asyncio.get_running_loop()
+        if self.shadow:
+            await self.shadow.start()
         for name in (signal.SIGINT,signal.SIGTERM):
             with suppress(NotImplementedError):
                 loop.add_signal_handler(name,self.stop.set)
@@ -517,6 +560,8 @@ class Observer:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
+            if self.shadow:
+                await self.shadow.close()
             # Wait for any in-flight CUDA work before closing its buffers.
             await loop.run_in_executor(self.executor,self.detector.close)
             self.executor.shutdown(wait=True)
@@ -543,6 +588,8 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--endpoint',default='http://192.168.60.1:7000')
     p.add_argument('--engine',type=Path,required=True)
+    p.add_argument('--installation-root',type=Path,help='Stable settings directory, independent of model version')
+    p.add_argument('--shadow-config',type=Path,help='Opt-in CPU parallel decision research; never vehicle control')
     p.add_argument('--metadata',type=Path,required=True)
     p.add_argument('--profile',type=Path,required=True)
     p.add_argument('--road-engine',type=Path,help='Optional verified YOLOP segmentation engine')
@@ -559,7 +606,7 @@ def parser():
     return p
 
 
-def main():
+def main(observer_factory=Observer):
     args = parser().parse_args()
     if args.rtc_debug:
         logging.basicConfig(level=logging.DEBUG)
@@ -572,7 +619,7 @@ def main():
         raise ValueError('Invalid frame rate or session duration')
     if not 1 <= args.max_mb <= 2048 or args.reserve_mb < 1024:
         raise ValueError('Recording limit 1..2048 MiB; keep at least 1024 MiB free')
-    asyncio.run(Observer(args).run())
+    asyncio.run(observer_factory(args).run())
 
 
 if __name__ == '__main__':

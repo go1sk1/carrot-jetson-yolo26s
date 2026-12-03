@@ -52,7 +52,11 @@ class CandidateRules:
         previous = self.last
         if previous and (row['session'] != previous['session'] or not 0 < t-previous['received_monotonic_s'] <= .3):
             self.reset(); previous = None
-        reasons = []
+        # A disagreement is a review recommendation, never an automatic label.
+        shadow = row.get('shadow_decision', {})
+        reasons = [r for r in shadow.get('review_reasons', [])
+                   if r in ('fusion_numerical_rejection','fusion_persistent_decision_disagreement')
+                   and shadow.get('vehicle_control_enabled') is False]
         detections = row.get('detections', [])
         # Raw overlapping vehicle classes persist before flagging. Filtered boxes
         # alone hide the evidence of car/truck duplicates.

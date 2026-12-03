@@ -7,6 +7,10 @@ import numpy as np
 
 SCHEMA = 'sidevision-control-replay-v1'
 TIMES = np.array([10 * (i / 32) ** 2 for i in range(33)], dtype=np.float64)
+# Conservative experiment rejection bounds, NOT validated K5 control limits.
+# They protect replay interpretation; this adapter still cannot enable a car.
+REPLAY_MAX_INITIAL_YAW_RATE_DELTA = .1
+REPLAY_MAX_ACTION_DELTA_MPS2 = .5
 
 
 def base_plan(plan):
@@ -73,22 +77,31 @@ This is a sensitivity experiment, NOT validated vehicle-control authority.
         new_tangent = np.gradient(changed[:, :2], TIMES, axis=0)
         # Coordinates stay in the initial camera frame: x can decrease after a
         # turn without the vehicle reversing. Do not reject curved roads by dx.
-        heading_delta = np.unwrap(np.arctan2(new_tangent[:, 1], new_tangent[:, 0])) - np.unwrap(np.arctan2(old_tangent[:, 1], old_tangent[:, 0]))
+        angle_delta = np.arctan2(new_tangent[:, 1], new_tangent[:, 0]) - np.arctan2(old_tangent[:, 1], old_tangent[:, 0])
+        heading_delta = np.unwrap(np.arctan2(np.sin(angle_delta), np.cos(angle_delta)))
         # Heading is undefined while stopped; never invent a turning direction.
         heading_delta[np.linalg.norm(old_tangent, axis=1) < 1.] = 0.
+        heading_rate_delta = np.gradient(heading_delta, TIMES)
+        if abs(heading_rate_delta[0]) > REPLAY_MAX_INITIAL_YAW_RATE_DELTA:
+            return reject('initial_heading_rate_discontinuity')
         changed[:, 11] += heading_delta
-        changed[:, 14] += np.gradient(heading_delta, TIMES)
+        changed[:, 14] += heading_rate_delta
+        kwargs = {'action_t': long_action_t, 'vEgoStopping': stopping_speed}
+        acceleration_delta = get_accel(changed[:, 3], changed[:, 6], TIMES, **kwargs)[0] - get_accel(old[:, 3], old[:, 6], TIMES, **kwargs)[0]
+        curvature_delta = get_curvature(changed[:, 11], changed[:, 14], TIMES, v_ego, lat_action_t) - get_curvature(old[:, 11], old[:, 14], TIMES, v_ego, lat_action_t)
+        lateral_acceleration_delta = curvature_delta * max(2.5, v_ego) ** 2
+        if not np.isfinite([acceleration_delta, lateral_acceleration_delta]).all():
+            return reject('nonfinite_decision')
+        if max(abs(acceleration_delta), abs(lateral_acceleration_delta)) > REPLAY_MAX_ACTION_DELTA_MPS2:
+            return reject('decision_delta_out_of_replay_bounds')
         result = dict(output)
         result['plan'] = changed[None].astype(native.dtype)
         if 'action' in output:
             action = np.asarray(output['action'])
             if action.shape != (1, 2) or not np.isfinite(action).all():
                 return reject('invalid_native_action')
-            kwargs = {'action_t': long_action_t, 'vEgoStopping': stopping_speed}
-            acceleration_delta = get_accel(changed[:, 3], changed[:, 6], TIMES, **kwargs)[0] - get_accel(old[:, 3], old[:, 6], TIMES, **kwargs)[0]
-            curvature_delta = get_curvature(changed[:, 11], changed[:, 14], TIMES, v_ego, lat_action_t) - get_curvature(old[:, 11], old[:, 14], TIMES, v_ego, lat_action_t)
             result['action'] = action.copy()
-            result['action'][0, 0] += curvature_delta * max(2.5, v_ego) ** 2
+            result['action'][0, 0] += lateral_acceleration_delta
             result['action'][0, 1] += acceleration_delta
         if any(not np.isfinite(result[k]).all() for k in ('plan', 'action') if k in result):
             return reject('nonfinite_decision')

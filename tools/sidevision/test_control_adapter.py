@@ -85,5 +85,22 @@ class ControlAdapterTests(unittest.TestCase):
             result, status = adapt(self.output, packet, **self.kw)
             self.assertIs(result, self.output); self.assertFalse(status['replay_applied'])
 
+    def test_small_position_jitter_does_not_become_large_steering_request(self):
+        # First horizon interval is only 9.8 ms: centimetre jitter is not a
+        # harmless path correction once differentiated into yaw rate.
+        p=np.array(self.packet['plan']);p[1,1]=.02;self.packet['plan']=p.tolist()
+        for with_action in (True,False):
+            output=self.output if with_action else {'plan':self.output['plan']}
+            result,status=adapt(output,self.packet,**self.kw)
+            self.assertIs(result,output)
+            self.assertEqual(status['reason'],'initial_heading_rate_discontinuity')
+
+    def test_excessive_braking_residual_reverts_whole_output(self):
+        p=np.array(self.packet['plan']);p[:,2]-=np.minimum(TIMES,2.)
+        self.packet['plan']=p.tolist()
+        result,status=adapt(self.output,self.packet,**self.kw)
+        self.assertIs(result,self.output)
+        self.assertEqual(status['reason'],'decision_delta_out_of_replay_bounds')
+
 
 if __name__ == '__main__': unittest.main()

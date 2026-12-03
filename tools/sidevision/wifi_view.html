@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>젯슨 객체인식</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,"Malgun Gothic",sans-serif;background:#10171d;color:#e8f0f2}
+*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:auto;padding:20px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}h1{font-size:22px;margin:0}
+button{font:inherit;border:1px solid #3d5059;border-radius:8px;padding:11px 14px;background:#1c2a32;color:inherit;cursor:pointer}
+button:focus-visible{outline:2px solid #81e4bc}
+#screen{position:relative;background:#070c10;aspect-ratio:16/9;border:1px solid #2e414c;border-radius:12px;overflow:hidden}
+canvas{display:block;width:100%;height:100%;object-fit:contain}#empty{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:20px;color:#b8cbd4}
+#empty[hidden]{display:none}#empty strong{font-size:20px;color:#eef5f6;margin-bottom:8px}
+#screen:fullscreen{border:0;border-radius:0;display:grid;align-content:center}#screen:fullscreen canvas{max-height:100vh}
+.summary{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin:16px 0;color:#b9cbd3}
+#state{color:#8be4bd;font-weight:600}#detail{min-height:24px;color:#b9cbd3}
+#objects{display:flex;gap:8px;flex-wrap:wrap;padding:0;list-style:none}#objects li{padding:7px 11px;background:#20323b;border-radius:6px}
+#decision{min-height:94px;padding:12px;background:#192831;border-radius:8px;font-size:14px;line-height:1.6}
+.note{font-size:13px;color:#91a9b7;margin-top:24px}
+@media(max-width:600px){main{padding:14px}h1{font-size:20px}header button{padding:9px 12px}.summary{gap:10px;font-size:14px}}
+</style></head>
+<body><main>
+<header><h1>젯슨 객체인식</h1><button id="fullscreen" type="button">전체 화면</button></header>
+<section id="viewer">
+<div id="screen"><canvas id="canvas" hidden></canvas><div id="empty"><strong id="emptyTitle">젯슨 연결 중</strong><span id="emptyDetail">인식 영상의 응답을 기다리고 있습니다.</span></div></div>
+<div class="summary"><span id="state" role="status">연결 중</span><span id="timing"></span><span id="simulation"></span></div>
+<div id="detail"></div><ul id="objects"></ul>
+<div id="decision">결합 판단 비교: 영상 대기 중</div>
+<p class="note">같은 Wi-Fi에서 젯슨의 인식 결과를 확인하는 화면입니다. 동승자 또는 정차 상태에서 확인해 주세요.</p>
+</section></main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),canvas=$('canvas'),ctx=canvas.getContext('2d');
+const states={starting:'인식 준비 중',receiving:'객체인식 수신 중',camera_waiting:'카메라 대기 중',
+vision_disabled:'Carrot Vision 꺼짐',driving_model_priority:'주행모델 처리 대기 중',
+connecting:'콤마 영상 연결 중',connection_waiting:'콤마 재연결 중',stream_busy:'콤마 영상 사용 중',
+stopped:'인식 서비스 종료',failed:'인식 서비스 확인 필요',storage_limit:'기록 저장 공간 확인 필요'};
+let generation=0,deadline=0;
+// Remove credentials stored by older viewer versions; no code is needed now.
+try{sessionStorage.removeItem('jetson-view-code')}catch{}
+if(location.hash)history.replaceState(null,'',location.pathname);
+function blank(title,description){
+ deadline=0;canvas.hidden=true;ctx.clearRect(0,0,canvas.width,canvas.height);$('empty').hidden=false;
+ $('emptyTitle').textContent=title;$('emptyDetail').textContent=description;$('state').textContent=title;
+ $('timing').textContent='';$('detail').textContent='';$('objects').replaceChildren();
+ $('decision').textContent='결합 판단 비교: 영상 대기 중';
+}
+function start(){
+ const mine=++generation;blank('젯슨 연결 중','인식 영상의 응답을 기다리고 있습니다.');poll(mine);
+}
+async function draw(data,mine,arrived){
+ const f=data.frame;
+ if(!data.fresh||!f){blank(states[data.state]||'인식 영상 대기 중',data.state==='receiving'?'최근 영상이 멈춰 새 프레임을 기다립니다.':'새 인식 결과가 들어오면 자동으로 표시됩니다.');return}
+ const image=new Image();image.src='data:image/jpeg;base64,'+f.jpeg;await image.decode();
+ if(mine!==generation)return;
+ const until=arrived+Math.max(0,750-data.age_ms);
+ if(performance.now()>=until){blank('영상 갱신 대기','새 프레임을 기다리고 있습니다.');return}
+ const width=Math.min(f.width,960),height=Math.round(f.height*width/f.width);
+ canvas.width=width;canvas.height=height;ctx.save();ctx.scale(width/f.width,height/f.height);
+ ctx.drawImage(image,0,0,f.width,f.height);
+ ctx.lineWidth=Math.max(2,f.width/420);ctx.font=Math.max(18,f.width/50)+'px sans-serif';
+ for(const d of f.detections){
+  const [x,y,right,bottom]=d.box;
+  ctx.strokeStyle='#81f6b2';ctx.strokeRect(x,y,right-x,bottom-y);
+  const label=d.label+' '+Math.round(d.confidence*100)+'%',textY=Math.max(24,y-6);
+  const tw=ctx.measureText(label).width;ctx.fillStyle='#102c24';ctx.fillRect(x,textY-25,tw+8,30);
+  ctx.fillStyle='#afffd0';ctx.fillText(label,x+4,textY);
+ }
+ ctx.restore();canvas.hidden=false;$('empty').hidden=true;deadline=until;
+ $('state').textContent='객체인식 수신 중';$('timing').textContent='젯슨 수신 후 '+Math.round(data.age_ms)+' ms';
+ $('detail').textContent=f.detections.length?f.detections.length+'개 객체 · 인식 처리 '+Math.round(f.processing_ms)+' ms':'현재 프레임의 검출 객체 없음';
+ $('objects').replaceChildren(...f.detections.slice(0,20).map(d=>{
+  const li=document.createElement('li');li.textContent=d.label+' '+Math.round(d.confidence*100)+'%';return li;
+ }));
+ const s=f.shadow_decision;
+ if(s?.available){
+  const b=s.native_plan_baseline,c=s.native_plan_candidate;
+  $('decision').textContent='병행 계산 · 차량 제어 미적용 | 가감속 '+b.acceleration_mps2.toFixed(3)+' → '+c.acceleration_mps2.toFixed(3)+' m/s² | 곡률 '+b.curvature_per_m.toFixed(5)+' → '+c.curvature_per_m.toFixed(5)+' /m | '+(s.candidate_compared?'결합 후보 계산됨':'후보 제외: '+s.reason)+' | CPU '+s.cpu_compute_ms.toFixed(1)+' ms. 원본 프레임의 경로 계산 비교이며 실제 조향각·현재 제어 명령이 아닙니다.';
+ }else $('decision').textContent='결합 판단 비교 대기: '+(s?.reason||'설정 없음')+' · 차량 제어 미적용';
+}
+async function poll(mine){
+ while(mine===generation){
+  const started=performance.now(),controller=new AbortController(),timer=setTimeout(()=>controller.abort(),2500);
+  try{
+   const response=await fetch('/api/frame',{cache:'no-store',signal:controller.signal});
+   if(mine!==generation)return;
+   if(!response.ok)throw Error('HTTP '+response.status);
+   const data=await response.json(),arrived=performance.now();
+   if(mine!==generation)return;
+   $('simulation').textContent=data.simulation?'시험 영상':'';
+   // Include request transit time to avoid showing an old result as current.
+   data.age_ms=(data.age_ms??0)+(arrived-started);
+   await draw(data,mine,arrived);
+  }catch(error){if(mine===generation)blank('젯슨 재연결 중','같은 Wi-Fi 연결을 확인해 주세요. 자동으로 다시 시도합니다.')}
+  finally{clearTimeout(timer)}
+  await new Promise(resolve=>setTimeout(resolve,Math.max(100,350-(performance.now()-started))));
+ }
+}
+setInterval(()=>{if(deadline&&performance.now()>=deadline)blank('영상 갱신 대기','새 프레임을 기다리고 있습니다.')},100);
+$('fullscreen').addEventListener('click',async()=>{try{await $('screen').requestFullscreen()}catch{$('detail').textContent='이 브라우저에서 전체 화면을 지원하지 않습니다.'}});
+start();
+</script></body></html>

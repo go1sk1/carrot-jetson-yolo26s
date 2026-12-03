@@ -1,0 +1,127 @@
+"""Direct LAN preview of the existing observer's completed frames."""
+import asyncio
+import base64
+import json
+import logging
+from pathlib import Path
+import time
+
+from aiohttp import web
+
+
+class Preview:
+    """A bounded latest frame, shared by all browsers on the observer event loop."""
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.frame = None
+        self.published_at = None
+
+    def publish(self, record, jpeg):
+        now = self.clock()
+        if self.published_at is not None and now - self.published_at < 1 / 3:
+            return
+        if len(jpeg) > 2 * 1024 * 1024:
+            self.frame = None
+            return
+        self.frame = {
+            'session': record['session'], 'index': record['index'],
+            'width': record['width'], 'height': record['height'],
+            'received': record['received_monotonic_s'],
+            'detections': record['detections'][:300],
+            'processing_ms': record['processing_ms'],
+            'receive_to_result_ms': record['receive_to_result_ms'],
+            'source_frame_id': record.get('source_frame_id'),
+            'shadow_decision': {k:v for k,v in record.get('shadow_decision',{}).items()
+                                if k not in ('source_context','candidate_plan','baseline_plan','coefficients')},
+            'jpeg': base64.b64encode(jpeg).decode('ascii'),
+        }
+        self.published_at = now
+
+    def snapshot(self, state):
+        frame = self.frame
+        age = None if frame is None else self.clock() - frame['received']
+        fresh = (state['state'] == 'receiving' and state['session'] is not None
+                 and frame is not None and frame['session'] == state['session']
+                 and age is not None and 0 <= age <= .75)
+        return {
+            'state': state['state'], 'simulation': state.get('simulation', False),
+            'fresh': fresh, 'age_ms': None if age is None else round(age * 1000),
+            'frame': frame if fresh else None,
+        }
+
+
+def application(preview, status):
+    html = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
+
+    @web.middleware
+    async def headers(request, handler):
+        response = await handler(request)
+        response.headers.update({
+            'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+            'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                                      "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                                      "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        })
+        return response
+
+    async def page(request):
+        return web.Response(text=html, content_type='text/html')
+
+    async def snapshot(request):
+        return web.json_response(preview.snapshot(status()), dumps=lambda data: json.dumps(data, allow_nan=False))
+
+    app = web.Application(middlewares=[headers], client_max_size=4096)
+    app.router.add_get('/', page)
+    app.router.add_get('/api/frame', snapshot)
+    return app
+
+
+def configured_port(root):
+    config = json.loads((Path(root) / 'wifi-view.json').read_text(encoding='utf-8'))
+    if config.get('schema') != 1 or type(config.get('port')) is not int or not 1024 <= config['port'] <= 65535:
+        raise ValueError('Invalid Wi-Fi viewer configuration')
+    return config
+
+
+def settings_root(args):
+    return getattr(args, 'installation_root', None) or args.engine.parent.parent
+
+
+def main():
+    from .live import Observer, main as observer_main
+
+    class WifiObserver(Observer):
+        def __init__(self, args):
+            self.wifi_preview = Preview()
+            super().__init__(args)
+
+        def publish_preview(self, record, jpeg):
+            self.wifi_preview.publish(record, jpeg)
+
+        async def run(self):
+            runner = None
+            try:
+                config = configured_port(settings_root(self.args))
+                status = lambda: {'state': self.state, 'session': self.session_id, 'simulation': self.args.simulation}
+                runner = web.AppRunner(application(self.wifi_preview, status),
+                                       access_log=None, shutdown_timeout=2)
+                await runner.setup()
+                await web.TCPSite(runner, '0.0.0.0', config['port']).start()
+                print(json.dumps({'wifi_view_port': config['port'], 'state': 'listening'}), flush=True)
+            except (OSError, ValueError, KeyError):
+                logging.exception('Wi-Fi preview unavailable')
+                if runner:
+                    await runner.cleanup()
+                    runner = None
+            try:
+                await super().run()
+            finally:
+                if runner:
+                    await runner.cleanup()
+
+    observer_main(observer_factory=WifiObserver)
+
+
+if __name__ == '__main__':
+    main()

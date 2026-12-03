@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime,timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -26,14 +27,19 @@ def wifi():
 
 def observe(root):
     root=Path(root)
+    models=root/'models'
     # Avoid opening a second WebRTC observer when the earlier manual unit runs.
     old=subprocess.run(['systemctl','is-active','--quiet','sidevision-observer.service'])
     if old.returncode==0:raise RuntimeError('기존 수동 observer가 실행 중입니다. 먼저 종료하세요.')
     output=root/'sessions'/(datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:8])
-    cmd=[sys.executable,'-B','-m','tools.sidevision.live','--engine',str(root/'models/yolo26s-fp16.plan'),
-         '--metadata',str(root/'models/model-meta.json'),'--profile',str(root/'models/profile.json'),
-         '--road-engine',str(root/'models/yolop-fp16.plan'),'--review-spool',str(root/'candidates'),
+    module='tools.sidevision.wifi_view' if (root/'wifi-view.json').is_file() else 'tools.sidevision.live'
+    cmd=[sys.executable,'-B','-m',module,'--engine',str(models/'yolo26s-fp16.plan'),
+         '--installation-root',str(root),
+         '--metadata',str(models/'model-meta.json'),'--profile',str(models/'profile.json'),
+         '--road-engine',str(models/'yolop-fp16.plan'),'--review-spool',str(root/'candidates'),
          '--output',str(output),'--duration','3600','--max-fps','5','--max-mb','128']
+    shadow=root/'shadow-decision'/'config.json'
+    if shadow.is_file():cmd+=['--shadow-config',str(shadow)]
     try:
         from .cooperative import load_config
         cooperative=load_config(root,verify_models=True)
@@ -43,7 +49,11 @@ def observe(root):
     if cooperative:
         cmd[cmd.index('--duration')+1]='86400'
         cmd+=['--cooperative-schedule','/run/carrot-jetlink','--cooperative-id',cooperative['identity']]
-    result=subprocess.run(cmd)
+    # Bound only this observer child's BLAS workers; leave the primary service alone.
+    child_env=dict(os.environ)
+    if shadow.is_file():
+        child_env.update(OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',MKL_NUM_THREADS='1')
+    result=subprocess.run(cmd,env=child_env)
     raise SystemExit(result.returncode)
 
 
