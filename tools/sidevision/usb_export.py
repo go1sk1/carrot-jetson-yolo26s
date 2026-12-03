@@ -1,4 +1,4 @@
-"""Copy verified review packages to USB storage. Never format or delete files."""
+"""Copy review packages and bounded diagnostics; preserve unrelated USB files."""
 import argparse
 import json
 import os
@@ -12,6 +12,9 @@ from .core import immutable_digest as sha256
 from .learning_events import read_event, write_json
 from .rlog_capture import packages, validate_package
 from .spool_lock import spool_lock
+from .diagnostics import export_snapshot
+
+_diagnostic_exports={}
 
 
 def usb_volumes(tree):
@@ -96,7 +99,10 @@ def _export_locked(spool, mount, device_id='jetson'):
 def scan(spool, device_id, auto_mount=False):
     raw=subprocess.run(['lsblk','-J','-p','-o','PATH,TYPE,TRAN,FSTYPE,UUID,RO,MOUNTPOINTS'],check=True,capture_output=True,text=True,timeout=10)
     results=[]
-    for volume in usb_volumes(json.loads(raw.stdout)):
+    volumes=usb_volumes(json.loads(raw.stdout))
+    for key in list(_diagnostic_exports):
+        if key not in {v['uuid'] for v in volumes}:del _diagnostic_exports[key]
+    for volume in volumes:
         try:
             mounts=volume['mounts']
             if not mounts and auto_mount:
@@ -106,8 +112,17 @@ def scan(spool, device_id, auto_mount=False):
                 check=subprocess.run(['findmnt','-J','-S',volume['device'],'-o','TARGET'],check=True,capture_output=True,text=True,timeout=5)
                 mounts=[f['target'] for f in json.loads(check.stdout).get('filesystems',[])]
             if not mounts:raise OSError('USB가 마운트되지 않았습니다.')
+            cached=_diagnostic_exports.get(volume['uuid'])
+            if cached and time.monotonic()-cached[0]<60:diagnostic=cached[1]
+            else:
+                try:
+                    machine=Path('/etc/machine-id').read_bytes()
+                    import hashlib
+                    diagnostic=export_snapshot(Path(spool).parent/'diagnostics',mounts[0],hashlib.sha256(machine).hexdigest()[:12])
+                    _diagnostic_exports[volume['uuid']]=(time.monotonic(),diagnostic)
+                except Exception as error:diagnostic={'state':'waiting','reason':str(error)[:250]}
             result=export_to(spool,mounts[0],device_id)
-            results.append({'uuid':volume['uuid'],'state':'complete',**result})
+            results.append({'uuid':volume['uuid'],'state':'complete','diagnostics':diagnostic,**result})
         except Exception as e:
             results.append({'uuid':volume['uuid'],'state':'waiting','reason':str(e)[:300]})
     write_json(Path(spool)/'usb-status.json',{'checked_utc_s':time.time(),'volumes':results,'state':'waiting_for_usb' if not results else 'checked'})

@@ -16,6 +16,25 @@ ROOT=Path('/run/carrot-data/sidevision-learning')
 def run(*args):subprocess.run(list(map(str,args)),check=True)
 
 
+def service_units(root=ROOT,drive=False):
+    py=root/'venv/bin/python'
+    commands={
+        'diagnostics':('root',f'{py} -B -m tools.sidevision.diagnostics --root {root}/diagnostics'),
+        'observer':('jetlink',f'{py} -B -m tools.sidevision.device_setup observe --root {root}'),
+        'usb':('root',f'{py} -B -m tools.sidevision.usb_export --spool {root}/candidates --auto-mount'),
+        'rlogs':('jetlink',f'{py} -B -m tools.sidevision.rlog_capture --spool {root}/candidates')}
+    if drive:commands['drive']=('jetlink',f'{py} -B -m tools.sidevision.cloud_queue upload --watch --config {root}/private/cloud-settings.json --directory {root}/candidates')
+    units={}
+    for name,(user,command) in commands.items():
+        order=('Before=sidevision-review-observer.service sidevision-review-usb.service sidevision-review-rlogs.service sidevision-review-drive.service\n'
+               if name=='diagnostics' else 'After=sidevision-review-diagnostics.service\n')
+        high,maximum=('64M','192M') if name=='diagnostics' else ('768M','1200M')
+        units['sidevision-review-'+name+'.service']=(f'[Unit]\nDescription=Sidevision review-only {name}\nAfter=network-online.target\n{order}RequiresMountsFor={root}\n\n'
+            f'[Service]\nUser={user}\nWorkingDirectory={root}\nEnvironment=PYTHONDONTWRITEBYTECODE=1\nEnvironment=SIDEVISION_DIAGNOSTICS=1\n'
+            f'ExecStart={command}\nRestart=always\nRestartSec=15\nNice=10\nMemoryHigh={high}\nMemoryMax={maximum}\nKillSignal=SIGINT\nTimeoutStopSec=60\n\n[Install]\nWantedBy=multi-user.target\n')
+    return units
+
+
 def install(source):
     if os.geteuid()!=0:raise RuntimeError('sudo python3 install.py 로 실행하세요.')
     if platform.machine()!='aarch64' or not Path('/etc/nv_tegra_release').exists():raise RuntimeError('Jetson에서만 설치할 수 있습니다.')
@@ -39,7 +58,7 @@ def install(source):
         if ROOT.is_symlink() or previous!=manifest or state.get('state')=='complete':
             raise FileExistsError('완료된 설치 또는 다른 버전을 보호합니다. 새 버전 이전 절차가 필요합니다.')
         resume=True
-    for name in ('observer','usb','drive','rlogs'):
+    for name in ('observer','usb','drive','rlogs','diagnostics'):
         unit=Path('/etc/systemd/system')/f'sidevision-review-{name}.service'
         if unit.exists() and (not resume or f'WorkingDirectory={ROOT}\n' not in unit.read_text()):
             raise FileExistsError('기존 서비스 보호: '+str(unit))
@@ -83,17 +102,12 @@ def install(source):
         (ROOT/'private/cloud-settings.json').write_text(json.dumps(config))
         (ROOT/'private/cloud-settings.json').chmod(0o600)
     for p in [ROOT,*ROOT.rglob('*')]:os.chown(p,account.pw_uid,account.pw_gid,follow_symlinks=False)
-    units={
-        'sidevision-review-observer':('jetlink',f'{py} -B -m tools.sidevision.device_setup observe --root {ROOT}'),
-        'sidevision-review-usb':('root',f'{py} -B -m tools.sidevision.usb_export --spool {ROOT}/candidates --auto-mount'),
-        'sidevision-review-rlogs':('jetlink',f'{py} -B -m tools.sidevision.rlog_capture --spool {ROOT}/candidates'),
-    }
-    if token.is_file() and settings.is_file():units['sidevision-review-drive']=('jetlink',f'{py} -B -m tools.sidevision.cloud_queue upload --watch --config {ROOT}/private/cloud-settings.json --directory {ROOT}/candidates')
+    units=service_units(ROOT,token.is_file() and settings.is_file())
     (ROOT/'systemd').mkdir(exist_ok=True)
-    for name,(user,command) in units.items():
-        unit=ROOT/'systemd'/(name+'.service')
+    for name,body in units.items():
+        unit=ROOT/'systemd'/name
         if unit.exists() and not resume:raise FileExistsError('기존 서비스 보호: '+str(unit))
-        unit.write_text(f'[Unit]\nDescription=Sidevision review-only collector\nAfter=network-online.target\nRequiresMountsFor={ROOT}\n\n[Service]\nUser={user}\nWorkingDirectory={ROOT}\nEnvironment=PYTHONDONTWRITEBYTECODE=1\nExecStart={command}\nRestart=always\nRestartSec=15\nNice=10\nMemoryHigh=768M\nMemoryMax=1200M\nKillSignal=SIGINT\nTimeoutStopSec=60\n\n[Install]\nWantedBy=multi-user.target\n')
+        unit.write_text(body)
     from tools.sidevision.boot import persist_bootstrap,restore
     persist_bootstrap()
     (ROOT/'install-state.json').write_text(json.dumps({'state':'complete','mode':'review-only','control_enabled':False}))

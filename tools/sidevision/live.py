@@ -19,6 +19,7 @@ import aiohttp
 
 from .core import sha256, timing_summary
 from .live_protocol import FrameSync, SERVICES, StateHistory, decode_compact, rtp_timestamp
+from .gpu_admission import GpuAdmission
 
 
 def atomic_json(path, value):
@@ -114,6 +115,8 @@ class Observer:
                        'reconnections':0,'exact_model_matches':0,'mapped_frames':0,
                        'metadata_errors':0,'stream_requests':0,'connected_sessions':0}
         self.frame_queue = asyncio.Queue(maxsize=1)
+        self.gpu_admission = GpuAdmission()
+        self.counts['gpu_deferred'] = 0
         self.executor = ThreadPoolExecutor(max_workers=1,thread_name_prefix='sidevision-detector')
         self.detector = Detector(args)
         self.history, self.sync = StateHistory(), FrameSync()
@@ -132,6 +135,7 @@ class Observer:
                      'engine_sha256':sha256(args.engine),'metadata_sha256':sha256(args.metadata),
                      'profile_sha256':sha256(args.profile),'max_fps':args.max_fps,
                      'observer_source_sha256':sha256(Path(__file__)),
+                     'gpu_policy':'defer-while-jetson-driving-model-present',
                      'protocol_source_sha256':sha256(Path(__file__).with_name('live_protocol.py')),
                      'runtime_versions':{name:importlib.metadata.version(name)
                                          for name in ('aiortc','aiohttp','av','cryptography','pyopenssl')},
@@ -198,6 +202,12 @@ class Observer:
             if session != self.session_id or time.monotonic()-received > .25:
                 self.counts['stale_dropped'] += 1
                 continue
+            if not self.gpu_admission.can_run():
+                self.counts['gpu_deferred'] += 1
+                self.last_result_at = None
+                self.transition('driving_model_priority',self.gpu_admission.blocked_reason())
+                next_at = time.monotonic()+.2
+                continue
             cycle_start = time.monotonic()
             result,jpeg = await loop.run_in_executor(self.executor,self.detector.process,frame,session,received)
             masks = result.pop('_masks', None)
@@ -250,6 +260,15 @@ class Observer:
             response.raise_for_status()
             data = await response.json()
         device = data.get('device',{})
+        # Never set CarrotVisionEnabled here. The device owner's switch wins.
+        self.gpu_admission.update(None)
+        if device.get('is_onroad') in (True,1) and device.get('carrot_vision_enabled') in (True,1):
+            try:
+                async with http.get(self.args.endpoint+'/api/egpu/model',timeout=aiohttp.ClientTimeout(total=1)) as response:
+                    if response.status == 200:
+                        self.gpu_admission.update(await response.json())
+            except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
+                pass
         self.route_id = None
         self.source_segment_index = None
         try:
@@ -376,6 +395,10 @@ class Observer:
                     if not onroad or not enabled:
                         self.transition('camera_waiting','Comma offroad or Carrot Vision disabled')
                         return
+                    if not self.gpu_admission.can_run():
+                        self.last_result_at = None
+                        self.transition('driving_model_priority',self.gpu_admission.blocked_reason())
+                        return
         finally:
             self.session_id = None
             self.last_result_at = None
@@ -393,10 +416,12 @@ class Observer:
             while not self.stop.is_set():
                 try:
                     onroad,enabled = await self.runtime(http)
-                    if not onroad:
-                        self.transition('camera_waiting','Comma is offroad; no stream requested')
-                    elif not enabled:
+                    if not enabled:
                         self.transition('vision_disabled','Carrot Vision is disabled')
+                    elif not onroad:
+                        self.transition('camera_waiting','Comma is offroad; no stream requested')
+                    elif not self.gpu_admission.can_run():
+                        self.transition('driving_model_priority',self.gpu_admission.blocked_reason())
                     else:
                         await self.connection(http)
                 except asyncio.CancelledError:

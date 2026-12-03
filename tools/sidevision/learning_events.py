@@ -14,6 +14,7 @@ import uuid
 import zipfile
 
 from .core import iou
+from .diagnostics import emit, status_event
 
 SCHEMA = 'sidevision-review-event-v1'
 
@@ -21,8 +22,13 @@ SCHEMA = 'sidevision-review-event-v1'
 def write_json(path, value):
     path = Path(path)
     temporary = path.with_suffix(path.suffix+'.pending')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    temporary.replace(path)
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+        temporary.replace(path)
+    except Exception as exc:
+        emit('storage_write_failed',file=path.name,error_type=type(exc).__name__,reason=str(exc))
+        raise
+    if path.name.endswith('-status.json'):status_event(path,value)
 
 
 class CandidateRules:

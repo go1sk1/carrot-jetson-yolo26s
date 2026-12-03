@@ -13,7 +13,7 @@ import subprocess
 
 ROOT=Path('/run/carrot-data/sidevision-learning')
 NAME='sidevision-review-bootstrap.service'
-SERVICES=('sidevision-review-observer.service','sidevision-review-usb.service',
+SERVICES=('sidevision-review-diagnostics.service','sidevision-review-observer.service','sidevision-review-usb.service',
           'sidevision-review-rlogs.service','sidevision-review-drive.service')
 
 
@@ -127,6 +127,8 @@ def restore(root=ROOT):
             command('systemctl','link','--runtime',path);units.append(name)
     command('systemctl','daemon-reload')
     enabled=root/'collection-enabled.json'
+    diagnostics='sidevision-review-diagnostics.service'
+    if diagnostics in units:command('systemctl','start',diagnostics)
     if enabled.is_file() and json.loads(enabled.read_text()).get('enabled') is True:
         command('systemctl','start','--no-block',*units)
     return units
@@ -136,7 +138,7 @@ def set_enabled(enabled,root=ROOT):
     durable(root/'collection-enabled.json',json.dumps({'enabled':bool(enabled)}).encode())
     if enabled:restore(root)
     else:
-        units=[name for name in SERVICES if (root/'systemd'/name).is_file()]
+        units=[name for name in SERVICES if (root/'systemd'/name).is_file() and name!='sidevision-review-diagnostics.service']
         command('systemctl','stop',*units)
 
 
