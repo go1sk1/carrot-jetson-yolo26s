@@ -10,6 +10,10 @@ import numpy as np
 
 from .core import sha256, timing_summary
 
+_PIXELS = np.arange(256, dtype=np.float32) / np.float32(255)
+_NORMALIZED_BGR = ((_PIXELS[:, None] - np.array([.485, .456, .406], np.float32))
+                   / np.array([.229, .224, .225], np.float32))[:, ::-1].reshape(256, 1, 3).copy()
+
 
 @dataclass(frozen=True)
 class Transform:
@@ -23,7 +27,7 @@ class Transform:
     input_height: int
 
 
-def prepare(frame, model, shape=(416, 640)):
+def prepare(frame, model, shape=(416, 640), out=None):
     if model not in ('yolop', 'yolopv2'):
         raise ValueError('Only yolop/yolopv2 are supported')
     if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
@@ -37,10 +41,11 @@ def prepare(frame, model, shape=(416, 640)):
     left, top = (iw-rw)//2, (ih-rh)//2
     canvas = np.full((ih, iw, 3), 114, np.uint8)
     canvas[top:top+rh, left:left+rw] = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_LINEAR)
-    rgb = canvas[:, :, ::-1].astype(np.float32) / 255.
-    if model == 'yolop':
-        rgb = (rgb - np.array([.485, .456, .406], np.float32)) / np.array([.229, .224, .225], np.float32)
-    tensor = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
+    tensor = np.empty((1, 3, ih, iw), np.float32) if out is None else out
+    if tensor.shape != (1, 3, ih, iw) or tensor.dtype != np.float32 or not tensor.flags.c_contiguous or not tensor.flags.writeable:
+        raise ValueError('Expected writable contiguous float32 road input')
+    normalized = cv2.LUT(canvas, _NORMALIZED_BGR if model == 'yolop' else _PIXELS)
+    np.copyto(tensor[0], normalized[:, :, ::-1].transpose(2, 0, 1))
     return tensor, Transform(w, h, rw, rh, left, top, iw, ih)
 
 
@@ -60,9 +65,11 @@ def decode(road, lane, transform, model):
         if not np.isfinite(value).all():
             raise ValueError('Non-finite segmentation output')
         crop = value[0, :, t.top:t.top+t.resized_height, t.left:t.left+t.resized_width]
-        restored = np.stack([cv2.resize(c.astype(np.float32), (t.width, t.height),
-                                      interpolation=cv2.INTER_LINEAR) for c in crop])
-        masks.append(restored.argmax(0) == 1 if len(restored) == 2 else restored[0] > .5)
+        restored = [cv2.resize(c.astype(np.float32), (t.width, t.height),
+                              interpolation=cv2.INTER_LINEAR) for c in crop]
+        # Two-class argmax is exactly a strict comparison (ties choose class 0).
+        # Avoid stacking and the strided generic argmax over full-resolution maps.
+        masks.append(restored[1] > restored[0] if len(restored) == 2 else restored[0] > .5)
     return np.stack(masks)
 
 

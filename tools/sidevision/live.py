@@ -20,6 +20,7 @@ import aiohttp
 from .core import sha256, timing_summary
 from .live_protocol import FrameSync, SERVICES, StateHistory, decode_compact, rtp_timestamp
 from .gpu_admission import GpuAdmission
+from .gpu_schedule import GpuDeferred, OptionalSchedule
 
 
 def atomic_json(path, value):
@@ -34,13 +35,12 @@ class Detector:
         self.args, self.engine, self.session = args, None, None
         self.road_engine = None
         self.brightness = None
+        self.scheduler = None
+        self.cooperative_prepared = False
 
-    def process(self, frame, session, timestamp):
+    def prepare(self):
         import cv2
-        import numpy as np
-        from .core import Tracker
-        from .native_trt import prepare, decode
-        from .profile import load_profile, filter_detections
+        from .profile import load_profile
         from .trt_backend import TrtEngine
         if self.engine is None:
             cv2.setNumThreads(1)
@@ -56,30 +56,49 @@ class Detector:
             for _ in range(20):
                 self.engine.run()
             self.engine.capture_graph()
+        if getattr(self.args, 'road_engine', None) and self.road_engine is None:
+            self.road_engine = TrtEngine(str(self.args.road_engine))
+            if self.road_engine.input_shapes != {'images': (1,3,416,640)} or set(self.road_engine.outputs) != {'road','lane'}:
+                raise ValueError('Expected YOLOP 640x416 segmentation engine')
+            self.road_engine.host_input('images').fill(0)
+            self.road_engine.warm()
+
+    def prepare_cooperative(self):
+        if self.scheduler is None:
+            self.scheduler=OptionalSchedule(self.args.cooperative_schedule,identity=self.args.cooperative_id)
+        self.scheduler.prepare_idle(self.prepare)
+        self.cooperative_prepared=True
+
+    def infer(self, engine, budget):
+        return self.scheduler.run(engine.run,budget) if self.scheduler else engine.run()
+
+    def process(self, frame, session, timestamp):
+        import cv2
+        import numpy as np
+        from .core import Tracker
+        from .native_trt import prepare, decode
+        from .profile import filter_detections
+        if getattr(self.args,'cooperative_schedule',None) and not self.cooperative_prepared:
+            raise GpuDeferred('Offroad preparation is required before cooperative inference')
+        if self.engine is None:self.prepare()
         if self.session != session:
             self.tracker, self.session = Tracker(), session
             self.brightness = None
         begin = time.monotonic()
         pixels = frame.to_ndarray(format='bgr24')
-        tensor, transform = prepare(pixels, self.meta['imgsz'])
-        np.copyto(self.engine.host_input('images'), tensor, casting='same_kind')
+        _, transform = prepare(pixels, self.meta['imgsz'], out=self.engine.host_input('images'))
         before_infer = time.monotonic()
-        output = next(iter(self.engine.run().values()))
+        output = next(iter(self.infer(self.engine,.008).values()))
         inference_ms = (time.monotonic()-before_infer)*1000
         raw = decode(output, transform, self.meta)
         filtered = filter_detections(raw, self.profile['rules'])
-        tracked = self.tracker.update(filtered, timestamp)
         masks = None
         if getattr(self.args, 'road_engine', None):
             from .road import prepare as road_prepare, decode as road_decode
-            if self.road_engine is None:
-                self.road_engine = TrtEngine(str(self.args.road_engine))
-                if self.road_engine.input_shapes != {'images': (1,3,416,640)} or set(self.road_engine.outputs) != {'road','lane'}:
-                    raise ValueError('Expected YOLOP 640x416 segmentation engine')
-            road_tensor, road_transform = road_prepare(pixels, 'yolop')
-            self.road_engine.load_inputs({'images':road_tensor})
-            road_outputs = self.road_engine.run()
+            _, road_transform = road_prepare(pixels, 'yolop', out=self.road_engine.host_input('images'))
+            road_outputs = self.infer(self.road_engine,.010)
             masks = road_decode(road_outputs['road'],road_outputs['lane'],road_transform,'yolop')
+        tracked = self.tracker.update(filtered, timestamp)
         brightness = float(pixels[::16,::16].mean()/255)
         jump = 1 if self.brightness is None else abs(brightness-self.brightness)
         self.brightness = brightness
@@ -95,6 +114,7 @@ class Detector:
                 'processing_ms':processing_ms,'inference_transfer_ms':inference_ms,
                 'duplicate_boxes_removed':len(raw)-len(filtered),
                 'brightness_jump':jump, '_masks':masks,
+                'cooperative_gpu':self.scheduler is not None,
                 'cuda_graph': self.engine.graph_exec is not None}, jpeg.tobytes()
 
     def close(self):
@@ -102,6 +122,7 @@ class Detector:
             self.road_engine.close()
         if self.engine is not None:
             self.engine.close()
+        if self.scheduler is not None:self.scheduler.close()
 
 
 class Observer:
@@ -119,6 +140,8 @@ class Observer:
         self.counts['gpu_deferred'] = 0
         self.executor = ThreadPoolExecutor(max_workers=1,thread_name_prefix='sidevision-detector')
         self.detector = Detector(args)
+        self.preparation_error = None
+        self.offroad_since = None
         self.history, self.sync = StateHistory(), FrameSync()
         self.session_id = None
         self.route_id = None
@@ -135,7 +158,7 @@ class Observer:
                      'engine_sha256':sha256(args.engine),'metadata_sha256':sha256(args.metadata),
                      'profile_sha256':sha256(args.profile),'max_fps':args.max_fps,
                      'observer_source_sha256':sha256(Path(__file__)),
-                     'gpu_policy':'defer-while-jetson-driving-model-present',
+                     'gpu_policy':'cooperative-primary-priority' if getattr(args,'cooperative_schedule',None) else 'defer-while-jetson-driving-model-present',
                      'protocol_source_sha256':sha256(Path(__file__).with_name('live_protocol.py')),
                      'runtime_versions':{name:importlib.metadata.version(name)
                                          for name in ('aiortc','aiohttp','av','cryptography','pyopenssl')},
@@ -170,6 +193,8 @@ class Observer:
         valid = self.session_id is not None and self.state == 'receiving' and age is not None and age <= .5
         atomic_json(self.args.output/'status.json', {
             'state':self.state,'reason':self.reason,'observation_only':True,
+            'cooperative_prepared':self.detector.cooperative_prepared,
+            'cooperative_prepare_error':self.preparation_error,
             'simulation':self.args.simulation,'result_fresh':valid,
             'last_result_age_ms':None if age is None else age*1000,
             'elapsed_s':now-self.started,'session':self.session_id,'counts':self.counts,
@@ -189,6 +214,17 @@ class Observer:
         self.stream.flush()
         self.disk_bytes += len(encoded.encode('utf-8'))
 
+    def gpu_allowed(self):
+        if not getattr(getattr(self,'args',None),'cooperative_schedule',None):
+            return self.gpu_admission.can_run()
+        return (self.detector.cooperative_prepared and self.detector.scheduler is not None
+                and self.detector.scheduler.available())
+
+    def gpu_reason(self):
+        if getattr(getattr(self,'args',None),'cooperative_schedule',None):
+            return self.preparation_error or '주행모델 GPU 우선권 또는 정차 상태 모델 준비를 기다립니다.'
+        return self.gpu_admission.blocked_reason()
+
     async def consume(self):
         next_at = 0
         loop = asyncio.get_running_loop()
@@ -202,14 +238,19 @@ class Observer:
             if session != self.session_id or time.monotonic()-received > .25:
                 self.counts['stale_dropped'] += 1
                 continue
-            if not self.gpu_admission.can_run():
+            if not self.gpu_allowed():
                 self.counts['gpu_deferred'] += 1
                 self.last_result_at = None
-                self.transition('driving_model_priority',self.gpu_admission.blocked_reason())
+                self.transition('driving_model_priority',self.gpu_reason())
                 next_at = time.monotonic()+.2
                 continue
             cycle_start = time.monotonic()
-            result,jpeg = await loop.run_in_executor(self.executor,self.detector.process,frame,session,received)
+            try:
+                result,jpeg = await loop.run_in_executor(self.executor,self.detector.process,frame,session,received)
+            except GpuDeferred:
+                self.counts['gpu_deferred']+=1
+                next_at=cycle_start+1/self.args.max_fps
+                continue  # No partial result or empty object annotation is recorded.
             masks = result.pop('_masks', None)
             # Frame-sync messages are sent with the NEXT frame. Never attach the
             # most recent model just because a mapping for this frame is missing.
@@ -262,13 +303,29 @@ class Observer:
         device = data.get('device',{})
         # Never set CarrotVisionEnabled here. The device owner's switch wins.
         self.gpu_admission.update(None)
-        if device.get('is_onroad') in (True,1) and device.get('carrot_vision_enabled') in (True,1):
+        model=None
+        if device.get('carrot_vision_enabled') in (True,1):
             try:
                 async with http.get(self.args.endpoint+'/api/egpu/model',timeout=aiohttp.ClientTimeout(total=1)) as response:
                     if response.status == 200:
-                        self.gpu_admission.update(await response.json())
+                        model=await response.json()
+                        self.gpu_admission.update(model)
             except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
                 pass
+        offroad=device.get('is_offroad') in (True,1) and device.get('is_onroad') in (False,0)
+        self.offroad_since=(self.offroad_since or time.monotonic()) if offroad else None
+        if (getattr(self.args,'cooperative_schedule',None) and offroad and model
+                and time.monotonic()-self.offroad_since>=2
+                and not self.detector.cooperative_prepared and not self.preparation_error):
+            link=model.get('jetlink',{})
+            if model.get('ok') is True and link.get('fresh') is True and link.get('state')=='ready' and not link.get('active'):
+                try:
+                    await asyncio.get_running_loop().run_in_executor(self.executor,self.detector.prepare_cooperative)
+                    self.write({'type':'cooperative_prepared','elapsed_s':time.monotonic()-self.started})
+                except (GpuDeferred,FileNotFoundError):pass
+                except Exception as error:
+                    self.preparation_error=str(error)[:250]
+                    self.write({'type':'cooperative_prepare_failed','error':self.preparation_error})
         self.route_id = None
         self.source_segment_index = None
         try:
@@ -395,9 +452,9 @@ class Observer:
                     if not onroad or not enabled:
                         self.transition('camera_waiting','Comma offroad or Carrot Vision disabled')
                         return
-                    if not self.gpu_admission.can_run():
+                    if not self.gpu_allowed():
                         self.last_result_at = None
-                        self.transition('driving_model_priority',self.gpu_admission.blocked_reason())
+                        self.transition('driving_model_priority',self.gpu_reason())
                         return
         finally:
             self.session_id = None
@@ -420,8 +477,8 @@ class Observer:
                         self.transition('vision_disabled','Carrot Vision is disabled')
                     elif not onroad:
                         self.transition('camera_waiting','Comma is offroad; no stream requested')
-                    elif not self.gpu_admission.can_run():
-                        self.transition('driving_model_priority',self.gpu_admission.blocked_reason())
+                    elif not self.gpu_allowed():
+                        self.transition('driving_model_priority',self.gpu_reason())
                     else:
                         await self.connection(http)
                 except asyncio.CancelledError:
@@ -497,6 +554,8 @@ def parser():
     p.add_argument('--reserve-mb',type=int,default=2048)
     p.add_argument('--simulation',action='store_true',help='Label fixture tests; never enables a real camera')
     p.add_argument('--rtc-debug',action='store_true',help='Record WebRTC diagnostics; may include LAN addresses')
+    p.add_argument('--cooperative-schedule',type=Path,help='Opt-in primary-priority scheduler runtime directory')
+    p.add_argument('--cooperative-id',help='Verified runtime and engine identity')
     return p
 
 
@@ -508,8 +567,9 @@ def main():
     u = urlsplit(args.endpoint)
     if u.scheme not in ('http','https') or not u.hostname or u.username or u.path:
         raise ValueError('Endpoint must be an HTTP(S) origin without credentials or a path')
-    if not 1 <= args.max_fps <= 20 or not 1 <= args.duration <= 3600:
-        raise ValueError('Use 1..20 fps and 1..3600 seconds')
+    if bool(args.cooperative_schedule)!=bool(args.cooperative_id):raise ValueError('Cooperative directory and identity are both required')
+    if not 1 <= args.max_fps <= 20 or not 1 <= args.duration <= (86400 if args.cooperative_schedule else 3600):
+        raise ValueError('Invalid frame rate or session duration')
     if not 1 <= args.max_mb <= 2048 or args.reserve_mb < 1024:
         raise ValueError('Recording limit 1..2048 MiB; keep at least 1024 MiB free')
     asyncio.run(Observer(args).run())

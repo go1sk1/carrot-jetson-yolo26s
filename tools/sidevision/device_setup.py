@@ -34,6 +34,15 @@ def observe(root):
          '--metadata',str(root/'models/model-meta.json'),'--profile',str(root/'models/profile.json'),
          '--road-engine',str(root/'models/yolop-fp16.plan'),'--review-spool',str(root/'candidates'),
          '--output',str(output),'--duration','3600','--max-fps','5','--max-mb','128']
+    try:
+        from .cooperative import load_config
+        cooperative=load_config(root,verify_models=True)
+    except (OSError,ValueError) as error:
+        print('Cooperative observation paused: '+str(error),flush=True)
+        cooperative=None
+    if cooperative:
+        cmd[cmd.index('--duration')+1]='86400'
+        cmd+=['--cooperative-schedule','/run/carrot-jetlink','--cooperative-id',cooperative['identity']]
     result=subprocess.run(cmd)
     raise SystemExit(result.returncode)
 

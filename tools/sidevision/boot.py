@@ -1,7 +1,8 @@
 """Independent Sidevision services on the Carrot read-only base image.
 
-Only one new bootstrap unit and its own wants link are persisted in /usr/lib.
-The inference server, its venv, firmware and model files are never modified.
+Only our bootstrap unit and its own wants link are persisted in /usr/lib.
+An explicitly enabled, source-pinned scheduling hook is restored under /run.
+Signed inference sources, its venv, firmware and model files are unchanged.
 """
 import argparse
 from contextlib import contextmanager
@@ -32,10 +33,11 @@ def durable(path,data):
     finally:os.close(fd)
 
 
-def bootstrap_text(root=ROOT):
+def bootstrap_text(root=ROOT,cooperative=False):
+    order='After=carrot-protected-storage.service\nBefore=carrot-jetlink.service' if cooperative else 'After=carrot-protected-storage.service network-online.target'
     return f'''[Unit]
 Description=Restore independent Sidevision review services
-After=carrot-protected-storage.service network-online.target
+{order}
 RequiresMountsFor={root}
 ConditionPathExists={root}/install-state.json
 
@@ -87,8 +89,12 @@ def persist_bootstrap(root=ROOT):
         raise ValueError('Unsupported system filesystem')
     directory=Path('/usr/lib/systemd/system')
     unit=directory/NAME;link=directory/'multi-user.target.wants'/NAME
-    body=bootstrap_text().encode()
-    if unit.is_symlink() or (unit.exists() and unit.read_bytes()!=body):
+    config=Path(root)/'cooperative-config.json'
+    cooperative=config.is_file() and json.loads(config.read_text()).get('enabled') is True
+    body=bootstrap_text(cooperative=cooperative).encode()
+    old_body=unit.read_bytes() if unit.is_file() else None
+    known={bootstrap_text(cooperative=False).encode(),bootstrap_text(cooperative=True).encode()}
+    if unit.is_symlink() or old_body is not None and old_body not in known:
         raise FileExistsError('A different bootstrap service already exists')
     if link.exists() or link.is_symlink():
         if not link.is_symlink() or os.readlink(link)!='../'+NAME:
@@ -100,9 +106,12 @@ def persist_bootstrap(root=ROOT):
     audit.mkdir(exist_ok=True)
     if not (audit/'boot-registration-plan.json').exists():
         durable(audit/'boot-registration-plan.json',json.dumps(plan,indent=2).encode())
-    if not unit.exists() or not link.is_symlink():
+    if old_body!=body or not link.is_symlink():
+        if old_body is not None and old_body!=body:
+            import time
+            durable(audit/('bootstrap-before-'+str(time.time_ns())+'.service'),old_body)
         with temporary_writable('/',device):
-            if not unit.exists():durable(unit,body)
+            if old_body!=body:durable(unit,body)
             if not link.is_symlink():
                 link.parent.mkdir(parents=True,exist_ok=True);link.symlink_to('../'+NAME)
                 fd=os.open(link.parent,os.O_RDONLY|os.O_DIRECTORY)
@@ -120,6 +129,11 @@ def restore(root=ROOT):
     state=json.loads((root/'install-state.json').read_text())
     if state.get('state')!='complete' or state.get('control_enabled') is not False:
         raise ValueError('Review installation is not ready')
+    try:
+        from .cooperative import configure_runtime
+        if (root/'cooperative-config.json').is_file():configure_runtime(root)
+    except (OSError,ValueError) as error:
+        print('Cooperative scheduling unavailable: '+str(error),flush=True)
     units=[]
     for name in SERVICES:
         path=root/'systemd'/name

@@ -17,8 +17,10 @@ import numpy as np
 from .core import Tracker, sha256, timing_summary
 from .profile import load_profile, filter_detections
 
+_PIXELS = np.arange(256, dtype=np.float32) / np.float32(255)
 
-def prepare(frame, size):
+
+def prepare(frame, size, out=None):
     h, w = frame.shape[:2]
     ratio = min(size / h, size / w)
     nw, nh = round(w * ratio), round(h * ratio)
@@ -26,8 +28,12 @@ def prepare(frame, size):
     resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
     padded = cv2.copyMakeBorder(resized, top, size-nh-top, left, size-nw-left,
                                cv2.BORDER_CONSTANT, value=(114, 114, 114))
-    tensor = np.ascontiguousarray(padded[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32)
-    tensor /= 255.
+    tensor = np.empty((1, 3, size, size), np.float32) if out is None else out
+    if tensor.shape != (1, 3, size, size) or tensor.dtype != np.float32 or not tensor.flags.c_contiguous or not tensor.flags.writeable:
+        raise ValueError('Expected writable contiguous float32 detector input')
+    # Fixed uint8 normalization can be looked up exactly, without repeated
+    # floating-point passes. The live caller supplies its pinned input buffer.
+    np.copyto(tensor[0], cv2.LUT(padded, _PIXELS)[:, :, ::-1].transpose(2, 0, 1))
     return tensor, (ratio, left, top, w, h)
 
 

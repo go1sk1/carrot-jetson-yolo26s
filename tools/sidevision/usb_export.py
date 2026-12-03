@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import time
 
@@ -15,6 +16,45 @@ from .spool_lock import spool_lock
 from .diagnostics import export_snapshot
 
 _diagnostic_exports={}
+
+
+def checked_mount(volume):
+    """Mount removable data under writable /run on protected Carrot systems."""
+    device=Path(volume['device'])
+    if getattr(os,'geteuid',lambda:-1)()!=0:
+        subprocess.run(['udisksctl','mount','--block-device',str(device),'--options','nosuid,nodev,noexec'],
+                       check=True,capture_output=True,text=True,timeout=20)
+    else:
+        info=device.lstat()
+        if not stat.S_ISBLK(info.st_mode):raise ValueError('USB source is not a block device')
+        # Recheck the UUID before using the device name, which hotplug can reuse.
+        uuid=subprocess.run(['blkid','-s','UUID','-o','value',str(device)],check=True,capture_output=True,text=True,timeout=5).stdout.strip()
+        if uuid!=volume['uuid']:raise ValueError('USB device identity changed')
+        base=Path('/run/sidevision-usb')
+        base.mkdir(mode=0o700,exist_ok=True)
+        for p in (base,*base.parents):
+            s=p.lstat()
+            if stat.S_ISLNK(s.st_mode) or not stat.S_ISDIR(s.st_mode) or s.st_uid!=0:
+                raise ValueError('Unsafe USB mount parent')
+        if base.stat().st_mode & 0o077:raise ValueError('Unsafe USB mount permissions')
+        target=base/uuid
+        target.mkdir(mode=0o700,exist_ok=True)
+        s=target.lstat()
+        if not stat.S_ISDIR(s.st_mode) or s.st_uid!=0 or s.st_mode & 0o077:
+            raise ValueError('Unsafe USB mount directory')
+        if target.is_mount() or any(target.iterdir()):raise ValueError('USB mount directory already occupied')
+        if device.lstat().st_rdev!=info.st_rdev:raise ValueError('USB device changed before mount')
+        subprocess.run(['mount','-o','rw,nosuid,nodev,noexec',str(device),str(target)],
+                       check=True,capture_output=True,text=True,timeout=20)
+    check=subprocess.run(['findmnt','-J','-S',str(device),'-o','TARGET,SOURCE,FSTYPE,OPTIONS'],
+                         check=True,capture_output=True,text=True,timeout=5)
+    filesystems=json.loads(check.stdout).get('filesystems',[])
+    if not filesystems:raise OSError('USB mount could not be verified')
+    for fs in filesystems:
+        if fs.get('fstype') and fs['fstype'] not in ('vfat','exfat','ext4','ntfs','ntfs3','fuseblk'):
+            raise ValueError('Unexpected mounted USB filesystem')
+        if 'ro' in fs.get('options','').split(','):raise OSError('USB mounted read-only')
+    return [fs['target'] for fs in filesystems]
 
 
 def usb_volumes(tree):
@@ -97,7 +137,9 @@ def _export_locked(spool, mount, device_id='jetson'):
 
 
 def scan(spool, device_id, auto_mount=False):
-    raw=subprocess.run(['lsblk','-J','-p','-o','PATH,TYPE,TRAN,FSTYPE,UUID,RO,MOUNTPOINTS'],check=True,capture_output=True,text=True,timeout=10)
+    # Without NAME or --tree, lsblk JSON is flat: a partition has TRAN=null
+    # and loses its USB parent, so an inserted FAT32 stick is silently skipped.
+    raw=subprocess.run(['lsblk','-J','-p','--tree','-o','NAME,PATH,TYPE,TRAN,FSTYPE,UUID,RO,MOUNTPOINTS'],check=True,capture_output=True,text=True,timeout=10)
     results=[]
     volumes=usb_volumes(json.loads(raw.stdout))
     for key in list(_diagnostic_exports):
@@ -106,11 +148,7 @@ def scan(spool, device_id, auto_mount=False):
         try:
             mounts=volume['mounts']
             if not mounts and auto_mount:
-                # udisks selects the actual filesystem/mountpoint; no shell and no format.
-                subprocess.run(['udisksctl','mount','--block-device',volume['device'],'--options','nosuid,nodev,noexec'],
-                               check=True,capture_output=True,text=True,timeout=20)
-                check=subprocess.run(['findmnt','-J','-S',volume['device'],'-o','TARGET'],check=True,capture_output=True,text=True,timeout=5)
-                mounts=[f['target'] for f in json.loads(check.stdout).get('filesystems',[])]
+                mounts=checked_mount(volume)
             if not mounts:raise OSError('USB가 마운트되지 않았습니다.')
             cached=_diagnostic_exports.get(volume['uuid'])
             if cached and time.monotonic()-cached[0]<60:diagnostic=cached[1]
@@ -124,7 +162,8 @@ def scan(spool, device_id, auto_mount=False):
             result=export_to(spool,mounts[0],device_id)
             results.append({'uuid':volume['uuid'],'state':'complete','diagnostics':diagnostic,**result})
         except Exception as e:
-            results.append({'uuid':volume['uuid'],'state':'waiting','reason':str(e)[:300]})
+            detail=(e.stderr or e.stdout or str(e)) if isinstance(e,subprocess.CalledProcessError) else str(e)
+            results.append({'uuid':volume['uuid'],'state':'waiting','reason':str(detail).strip()[:300]})
     write_json(Path(spool)/'usb-status.json',{'checked_utc_s':time.time(),'volumes':results,'state':'waiting_for_usb' if not results else 'checked'})
     return results
 
