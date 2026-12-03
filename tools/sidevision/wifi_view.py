@@ -50,7 +50,7 @@ class Preview:
         }
 
 
-def application(preview, status, installation_root=None):
+def application(preview, status, installation_root=None, *, comma_endpoint=None, viewer_port=8787):
     html = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
 
     @web.middleware
@@ -74,6 +74,17 @@ def application(preview, status, installation_root=None):
     app = web.Application(middlewares=[headers], client_max_size=4096)
     app.router.add_get('/', page)
     app.router.add_get('/api/frame', snapshot)
+    if comma_endpoint is not None:
+        from .viewer_discovery import announce_loop
+        async def discovery_lifecycle(app):
+            task = asyncio.create_task(announce_loop(comma_endpoint, viewer_port))
+            yield
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        app.cleanup_ctx.append(discovery_lifecycle)
     if installation_root is not None:
         from .app_update_ui import add_routes
         add_routes(app, installation_root)
@@ -107,7 +118,8 @@ def main():
             try:
                 config = configured_port(settings_root(self.args))
                 status = lambda: {'state': self.state, 'session': self.session_id, 'simulation': self.args.simulation}
-                runner = web.AppRunner(application(self.wifi_preview, status, settings_root(self.args)),
+                runner = web.AppRunner(application(self.wifi_preview, status, settings_root(self.args),
+                                       comma_endpoint=self.args.endpoint, viewer_port=config['port']),
                                        access_log=None, shutdown_timeout=2)
                 await runner.setup()
                 await web.TCPSite(runner, '0.0.0.0', config['port']).start()
