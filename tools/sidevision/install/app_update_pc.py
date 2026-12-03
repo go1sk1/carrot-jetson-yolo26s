@@ -34,7 +34,7 @@ source=base64.b64decode(files['app_updater.py']);module=types.ModuleType('setup_
 exec(compile(source,'app_updater.py','exec'),module.__dict__)
 release=module.decode_release(base64.b64decode(files['initial-release.json.gz']));module.validate_release(release)
 module.offroad();root=module.ROOT
-location=module.plain(root/'installation'/'app-update-pc-setup-20261203');location.mkdir(parents=True,exist_ok=True)
+location=module.plain(root/'installation'/('app-update-pc-setup-'+module.digest(source)[:12]));location.mkdir(parents=True,exist_ok=True)
 for name,data in [('app_updater.py',source),('initial-release.json',module.canonical(release))]:
     path=module.plain(location/name)
     if path.exists():

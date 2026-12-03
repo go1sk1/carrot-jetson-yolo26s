@@ -14,7 +14,7 @@ if len(packed)!=RELEASE_BYTES or module.digest(packed)!=RELEASE_SHA256:raise Run
 release=module.decode_release(packed)
 module.validate_release(release)
 module.offroad()
-location=module.plain(ROOT/'installation'/'app-update-setup-20261203')
+location=module.plain(ROOT/'installation'/('app-update-setup-'+module.digest(source)[:12]))
 location.mkdir(parents=True,exist_ok=True)
 for name,data in [('app_updater.py',source),('initial-release.json',module.canonical(release))]:
     path=module.plain(location/name)
