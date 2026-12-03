@@ -146,6 +146,8 @@ def event_archive(destination, samples, meta, reasons, truncated=False):
                   'source_segments':sorted({r.get('source_segment_index') for r,_,_ in samples if type(r.get('source_segment_index')) is int}),
                   'session':samples[0][0]['session'],'frames':len(records),'reasons':reasons,
                   'human_review_required':True,'control_enabled':False,'truncated_post_roll':truncated,
+                  'confirmed_false_positive':False,
+                  'sample_kind':'research_observation' if reasons and all(r['code'].startswith('research_') for r in reasons) else 'review_candidate',
                   'log_kind':'received compact-state JSONL, not a complete rlog',
                   'perception':meta,'files':files}
         archive.writestr('event.json',json.dumps(manifest,ensure_ascii=False,allow_nan=False))
@@ -158,6 +160,9 @@ class EventRecorder:
         self.spool=Path(spool); self.spool.mkdir(parents=True,exist_ok=True)
         self.meta=meta; self.pre=pre; self.post=post; self.max_mb=max_mb; self.reserve_mb=reserve_mb
         self.rules=CandidateRules();self.ring=deque();self.pending=None;self.end=0;self.reasons=[]
+        from .research_sampling import ResearchSampler
+        from .perception_summary import SCHEMA as FEATURE_SCHEMA
+        self.research=ResearchSampler(enabled=meta.get('research_capture_schema')==FEATURE_SCHEMA)
         self.next_event=0;self.worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='review-writer')
         self.future=None;self.state={'state':'ready','saved':0,'skipped':0}
 
@@ -178,7 +183,7 @@ class EventRecorder:
             for p in self.spool.glob('*.zip'):
                 try:used+=p.stat().st_size
                 except FileNotFoundError:pass  # A verified USB transfer retired it.
-            estimated=sum(len(s[1])+s[0]['width']*s[0]['height']*2+8192 for s in samples)
+            estimated=sum(len(s[1])+s[0]['width']*s[0]['height']*2+s[0].get('_record_bytes',8192) for s in samples)
             if used+estimated > self.max_mb*1024**2 or shutil.disk_usage(self.spool).free-estimated < self.reserve_mb*1024**2:
                 self.state.update(state='storage_limit',skipped=self.state['skipped']+1);return
             path=self.spool/(datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex+'.zip')
@@ -189,12 +194,13 @@ class EventRecorder:
         t=row['received_monotonic_s']
         if self.ring and (row['session'] != self.ring[-1][0]['session'] or row.get('route_id') != self.ring[-1][0].get('route_id') or not 0<t-self.ring[-1][0]['received_monotonic_s']<=.3):
             self.flush(True); self.ring.clear(); self.rules.reset()
+        row['_record_bytes']=len(json.dumps(row,ensure_ascii=False,allow_nan=False).encode('utf-8'))+256
         sample=(row,jpeg,masks)
         self.ring.append(sample)
         def memory(samples):
-            return sum(len(s[1])+(s[2].nbytes if s[2] is not None else 0)+8192 for s in samples)
+            return sum(len(s[1])+(s[2].nbytes if s[2] is not None else 0)+s[0].get('_record_bytes',8192) for s in samples)
         while self.ring and (t-self.ring[0][0]['received_monotonic_s']>self.pre or len(self.ring)>50 or memory(self.ring)>120*1024**2): self.ring.popleft()
-        reasons=self.rules.update(row,masks)
+        reasons=sorted(set(self.rules.update(row,masks)+self.research.update(row)))
         if self.pending is not None:
             self.pending.append(sample)
             self.reasons.extend({'time_s':t,'code':r} for r in reasons)

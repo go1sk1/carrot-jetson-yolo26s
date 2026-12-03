@@ -93,11 +93,19 @@ class Detector:
         raw = decode(output, transform, self.meta)
         filtered = filter_detections(raw, self.profile['rules'])
         masks = None
+        perception_features = None
         if getattr(self.args, 'road_engine', None):
             from .road import prepare as road_prepare, decode as road_decode
             _, road_transform = road_prepare(pixels, 'yolop', out=self.road_engine.host_input('images'))
             road_outputs = self.infer(self.road_engine,.010)
             masks = road_decode(road_outputs['road'],road_outputs['lane'],road_transform,'yolop')
+            if getattr(self.args,'review_spool',None):
+                from .perception_summary import summarize, SCHEMA as FEATURE_SCHEMA
+                try:
+                    perception_features = summarize(output,road_outputs['road'],road_outputs['lane'])
+                except ValueError as error:
+                    perception_features = {'schema':FEATURE_SCHEMA,'available':False,'reason':str(error),
+                                           'vehicle_control_enabled':False}
         tracked = self.tracker.update(filtered, timestamp)
         brightness = float(pixels[::16,::16].mean()/255)
         jump = 1 if self.brightness is None else abs(brightness-self.brightness)
@@ -114,6 +122,7 @@ class Detector:
                 'processing_ms':processing_ms,'inference_transfer_ms':inference_ms,
                 'duplicate_boxes_removed':len(raw)-len(filtered),
                 'brightness_jump':jump, '_masks':masks,
+                'perception_features':perception_features,
                 'cooperative_gpu':self.scheduler is not None,
                 'cuda_graph': self.engine.graph_exec is not None}, jpeg.tobytes()
 
@@ -168,6 +177,9 @@ class Observer:
         self.recorder = None
         if getattr(args, 'review_spool', None):
             from .learning_events import EventRecorder
+            from .perception_summary import SCHEMA as FEATURE_SCHEMA
+            self.meta['research_capture_schema'] = FEATURE_SCHEMA
+            self.meta['research_sampling'] = 'Normal reference every 5 minutes and driver-input context; not automatic error labels'
             self.meta['road_engine_sha256'] = sha256(args.road_engine) if args.road_engine else None
             self.meta['review_rules_sha256'] = sha256(Path(__file__).with_name('learning_events.py'))
             self.recorder = EventRecorder(args.review_spool, self.meta)
