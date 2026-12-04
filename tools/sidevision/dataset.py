@@ -6,7 +6,8 @@ from pathlib import Path
 
 from .core import sha256
 
-CLASSES = {0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck'}
+# 80 is a Sidevision extension, outside the original COCO 0..79 classes.
+CLASSES = {0: 'person', 1: 'bicycle', 2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck', 80: 'etc'}
 
 
 def validate_annotations(document):
@@ -123,10 +124,11 @@ def export_dataset(annotations, source, output, split='train'):
             f'학습 포함 {len(frames)}개 장면 / {split}\n'
             'label-provenance.json에서 수정한 장면과 미검토 모델 초안의 수를 확인하세요.\n'
             '모델 초안은 정답 검증이 아닙니다. 정확도 평가는 별도 사람이 확인한 시험 자료로 하세요.\n'
-            'YOLO 정답: 0 person, 1 bicycle, 2 car, 3 motorcycle, 4 bus, 5 truck\n'
+            'YOLO 정답: 0 person, 1 bicycle, 2 car, 3 motorcycle, 4 bus, 5 truck, 6 etc\n'
             '한 원본의 모든 장면은 같은 분할에 유지하세요. 같은 주행의 다른 파일도 같은 분할에 묶으세요.\n'
             '이 자료는 하나의 분할입니다. 다른 주행으로 train/val/test를 구성한 뒤 학습하세요.\n'
-            'Sidevision은 6종 모델의 이름을 기준으로 COCO 번호를 자동 변환합니다. 기본 분석 필터를 그대로 사용하세요.\n', encoding='utf-8')
+            'Sidevision은 모델 이름을 기준으로 공통 번호를 변환합니다. etc의 공통 번호 80은 COCO 외 확장입니다.\n'
+            'etc: 지게차 등 기존 종류로 분류할 수 있는 항목이 없는 물체. 흐리거나 불확실한 상자는 검토 보류하세요.\n', encoding='utf-8')
         state.write_text(json.dumps({'state': 'complete', 'frames': len(frames), 'split': split}), encoding='utf-8')
         return output
     except BaseException as exc:

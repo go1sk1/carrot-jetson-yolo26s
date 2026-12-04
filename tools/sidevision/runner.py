@@ -15,9 +15,9 @@ def canonical_class_map(names):
     from .dataset import CLASSES
     names = dict(enumerate(names)) if isinstance(names, list) else names
     inverse = {name: key for key, name in CLASSES.items()}
-    if len(names)==6 and set(names.values())==set(inverse):
+    if set(names.values()) <= set(inverse):
         return {int(key):inverse[name] for key,name in names.items()}
-    return {int(key):int(key) for key in names}
+    return {int(key):80 if name == 'etc' else int(key) for key,name in names.items()}
 
 
 def analyze(args):
@@ -36,8 +36,8 @@ def analyze(args):
     if out.exists():
         raise FileExistsError(f'기존 결과를 보호합니다. 새 폴더 지정: {out}')
     classes = [int(x) for x in args.classes.split(',')]
-    if not classes or any(x < 0 or x > 79 for x in classes):
-        raise ValueError('COCO class ID는 0~79입니다.')
+    if not classes or any(x < 0 or x > 80 for x in classes):
+        raise ValueError('종류 번호는 COCO 0~79, 기타(etc) 80입니다.')
     images = sorted(p for p in source.iterdir() if p.suffix.lower() in IMAGE_EXT and p.is_file()) if source.is_dir() else []
     if source.is_file() and source.suffix.lower() in IMAGE_EXT:
         images = [source]

@@ -16,7 +16,7 @@ from .annotations import model_annotation, restore_policy, included_frames, is_i
 from .candidates import suggest_candidates
 from .core import iou, sha256
 
-LABELS = ['사람', '자전거', '자동차', '오토바이', '버스', '트럭']
+LABELS = ['사람', '자전거', '자동차', '오토바이', '버스', '트럭', '기타 (etc)']
 
 
 class Editor(tk.Toplevel):

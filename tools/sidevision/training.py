@@ -18,9 +18,44 @@ def training_class_map(names):
     if set(names) != set(range(len(names))) or len(set(names.values())) != len(names):
         raise ValueError('모델의 물체 종류 매핑이 잘못되었습니다.')
     reverse = {name: index for index, name in names.items()}
-    if not set(CLASSES.values()) <= set(reverse):
+    if not {name for key,name in CLASSES.items() if key != 80} <= set(reverse):
         raise ValueError('모델이 편집기의 6종 물체를 모두 지원하지 않습니다.')
-    return names, {i: reverse[name] for i, name in enumerate(CLASSES.values())}
+    return names, {i: reverse[name] for i, name in enumerate(CLASSES.values()) if name in reverse}
+
+
+def ensure_etc_class(model):
+    """Append a suppressed etc row without reinitializing pretrained class rows."""
+    names, _ = training_class_map(model.names)
+    if 'etc' in names.values(): return False
+    import torch
+    head = model.model.model[-1]
+    count = len(names)
+    branches = [head.cv3]
+    if getattr(head, 'end2end', False): branches.append(head.one2one_cv3)
+    for group in branches:
+        for branch in group:
+            old = branch[-1]
+            if not isinstance(old, torch.nn.Conv2d) or old.out_channels != count or old.groups != 1 or old.bias is None:
+                raise ValueError('etc 확장을 지원하지 않는 분류 헤드입니다.')
+    for group in branches:
+        for branch in group:
+            old = branch[-1]
+            new = torch.nn.Conv2d(old.in_channels, count+1, old.kernel_size, old.stride,
+                                 old.padding, old.dilation, bias=True, device=old.weight.device, dtype=old.weight.dtype)
+            with torch.no_grad():
+                new.weight[:count].copy_(old.weight); new.bias[:count].copy_(old.bias)
+                new.weight[count].zero_(); new.bias[count].fill_(-12.)
+            new.train(old.training)
+            branch[-1] = new
+    head.nc = count+1; head.no = head.nc + head.reg_max*4
+    model.model.yaml = {**model.model.yaml, 'nc':count+1}
+    model.model.names = {**names, count:'etc'}
+    return True
+
+
+def dataset_has_etc(dataset):
+    return any(any(line.split()[0] == '6' for line in label.read_text(encoding='utf-8').splitlines() if line.strip())
+               for _,label in dataset['pairs'])
 
 
 def remap_labels(text, mapping):
@@ -43,8 +78,9 @@ def inspect_dataset(directory, expected_split, allow_empty_labels=False):
     if not allow_empty_labels and not any(frame['boxes'] for frame in frames):
         raise ValueError('물체 정답이 하나도 없는 자료만으로는 학습/검증할 수 없습니다. 정상 물체 장면도 포함하세요.')
     mapping = json.loads((directory / 'classes.json').read_text(encoding='utf-8'))
-    if mapping != {'names': list(CLASSES.values()), 'original_coco_ids': list(CLASSES)}:
-        raise ValueError('학습 자료의 6종 종류 매핑이 다릅니다.')
+    allowed = [{'names': list(CLASSES.values())[:n], 'original_coco_ids': list(CLASSES)[:n]} for n in (6,7)]
+    if mapping not in allowed or any(b['class_id'] not in mapping['original_coco_ids'] for f in frames for b in f['boxes']):
+        raise ValueError('학습 자료의 종류 매핑이 다릅니다.')
     if status.get('frames') != len(frames):
         raise ValueError('학습 자료의 프레임 수가 일치하지 않습니다.')
     pairs = []
@@ -155,9 +191,14 @@ def _train_model(config):
         configure_runtime()
         from ultralytics import YOLO
         model = YOLO(str(base_model))
+        needs_etc = dataset_has_etc(train) or dataset_has_etc(val) or 'etc' in model.names.values()
+        if needs_etc: ensure_etc_class(model)
         names, label_mapping = training_class_map(model.names)
         comparison_model = comparison_model or str(base_model)
-        comparison_names, _ = training_class_map(YOLO(comparison_model).names)
+        comparison = YOLO(comparison_model)
+        if needs_etc: ensure_etc_class(comparison)
+        comparison_names, _ = training_class_map(comparison.names)
+        del comparison
         if comparison_names != names:
             raise ValueError('비교 모델과 시작 모델의 종류 매핑이 다릅니다. 같은 계열로 비교하세요.')
         manifest = {'config': config, 'starting_model':str(base_model), 'base_model_sha256': sha256(base_model),
@@ -187,6 +228,7 @@ def _train_model(config):
             comparison_model = comparison_model or str(base_model)
             state('baseline_validation',model=comparison_model)
             baseline=YOLO(comparison_model)
+            if needs_etc: ensure_etc_class(baseline)
             baseline.add_callback('on_val_batch_start',lambda _:cancelled())
             measured=baseline.val(data=str(data_file),split='val',imgsz=config['imgsz'],batch=config['batch'],
                 device=str(config['device']),workers=0,plots=False,project=str(output),name='previous-validation',rect=False,half=False)

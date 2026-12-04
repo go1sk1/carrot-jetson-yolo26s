@@ -2,6 +2,7 @@
 import math
 import os
 import time
+from pathlib import Path
 
 SCHEMA = 'sidevision-viewer-diagnostics-v1'
 MESSAGES = {
@@ -17,6 +18,14 @@ MESSAGES = {
     'gpu_window_wait': '주행모델 처리 사이에 객체인식이 실행될 시간을 기다립니다.',
     'camera_waiting': '카메라 영상을 기다립니다. 콤마 Offroad 대기 화면에서는 영상이 나오지 않습니다.',
 }
+
+
+def runtime_revision(module_path=__file__):
+    """Report the loaded immutable source, never the mutable active pointer."""
+    source = Path(module_path).absolute().parents[2]
+    if source.parent.name == 'releases' and source.parent.parent.name == 'app-updater':
+        return source.name
+    return 'development'
 
 
 def finite(value):
@@ -59,7 +68,7 @@ def snapshot(observer, clock=time.monotonic):
         elif raw.get('enabled') is False: code = 'primary_cooldown'
         else: code = 'gpu_window_wait'
     return {
-        'schema': SCHEMA, 'read_only': True, 'viewer_revision': '2026.12.04.12',
+        'schema': SCHEMA, 'read_only': True, 'viewer_revision': runtime_revision(),
         'state': state, 'wait_code': code,
         'message': MESSAGES.get(code, str(observer.reason)[:300]),
         'observer_pid': os.getpid(), 'uptime_s': round(max(0, now - observer.started), 1),

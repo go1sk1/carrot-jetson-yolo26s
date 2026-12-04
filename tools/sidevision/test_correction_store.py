@@ -209,3 +209,14 @@ class CorrectionStoreTest(unittest.TestCase):
         self.assertFalse(result['deployed'])
         manifest=json.loads((self.root/'training-output/manifest.json').read_text())
         self.assertEqual(set(manifest['data']['train']['annotation_origins']),{'user_edited','assistant_secondpass'})
+
+    def test_etc_survives_sync_and_next_training_snapshot(self):
+        self.change(self.rows[0],lambda d:d['frames'][0]['boxes'][0].update(class_id=80))
+        path,_,_=self.bundle();store=Store(self.root/'remote');library=Corpus(self.root/'library')
+        try:
+            store.import_bundle(path)
+            store.replay_into(library,{'pairs':[],'source_hashes':set(),'route_ids':set()})
+            snapshot=library.snapshot(pending_only=True)
+            self.assertTrue(any(b['class_id']==80 for f in snapshot['document']['frames'] for b in f['boxes']))
+            self.assertTrue(any(label.read_text().startswith('6 ') for _,label in snapshot['pairs']))
+        finally:library.close();store.close()

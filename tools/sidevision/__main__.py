@@ -25,7 +25,7 @@ def main():
     run.add_argument('--stride', type=int, default=1)
     run.add_argument('--max-frames', type=int, default=0, help='분석 프레임 제한, 0=전체')
     run.add_argument('--fps', type=float, default=0, help='영상 FPS 누락 시 또는 이미지 슬라이드 FPS')
-    run.add_argument('--classes', default='0,1,2,3,5,7', help='COCO: 사람,자전거,차,오토바이,버스,트럭')
+    run.add_argument('--classes', default='0,1,2,3,5,7,80', help='사람,자전거,차,오토바이,버스,트럭,기타(etc=80)')
     run.add_argument('--live-preview', action='store_true', help='GUI용 분석 프레임 미리보기 전송')
     run.add_argument('--road', action='store_true', help='YOLOP 도로·차선 수정 초안도 저장')
     sub.add_parser('ui', help='파일 선택 창 열기')
