@@ -16,6 +16,7 @@ canvas{display:block;width:100%;height:100%;object-fit:contain}#empty{position:a
 #state{color:#8be4bd;font-weight:600}#detail{min-height:24px;color:#b9cbd3}
 #objects{display:flex;gap:8px;flex-wrap:wrap;padding:0;list-style:none}#objects li{padding:7px 11px;background:#20323b;border-radius:6px}
 #decision{min-height:94px;padding:12px;background:#192831;border-radius:8px;font-size:14px;line-height:1.6}
+#diagnosticPanel{margin-top:18px;padding:14px;border:1px solid #3d5059;border-radius:10px}#diagnosticPanel pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6}
 .note{font-size:13px;color:#91a9b7;margin-top:24px}
 @media(max-width:600px){main{padding:14px}h1{font-size:20px}header button{padding:9px 12px}.summary{gap:10px;font-size:14px}}
 </style></head>
@@ -32,6 +33,7 @@ canvas{display:block;width:100%;height:100%;object-fit:contain}#empty{position:a
 <div class="summary"><span id="state" role="status">연결 중</span><span id="timing"></span><span id="simulation"></span></div>
 <div id="detail"></div><ul id="objects"></ul>
 <div id="decision">결합 판단 비교: 영상 대기 중</div>
+<details id="diagnosticPanel"><summary>인식 대기 원인 · 진단 정보</summary><pre id="diagnosticText">진단 정보를 확인합니다.</pre><button id="refreshDiagnostic" type="button">진단 새로고침</button></details>
 <p class="note">같은 Wi-Fi에서 젯슨의 인식 결과를 확인하는 화면입니다. 동승자 또는 정차 상태에서 확인해 주세요.</p>
 </section></main>
 <script>
@@ -56,7 +58,7 @@ function start(){
 }
 async function draw(data,mine,arrived){
  const f=data.frame;
- if(!data.fresh||!f){blank(states[data.state]||'인식 영상 대기 중',data.state==='receiving'?'최근 영상이 멈춰 새 프레임을 기다립니다.':'새 인식 결과가 들어오면 자동으로 표시됩니다.');return}
+ if(!data.fresh||!f){blank(states[data.state]||'인식 영상 대기 중',data.reason||(data.state==='receiving'?'최근 영상이 멈춰 새 프레임을 기다립니다.':'새 인식 결과가 들어오면 자동으로 표시됩니다.'));return}
  const image=new Image();image.src='data:image/jpeg;base64,'+f.jpeg;await image.decode();
  if(mine!==generation)return;
  const until=arrived+Math.max(0,750-data.age_ms);
@@ -105,6 +107,26 @@ async function poll(mine){
 setInterval(()=>{if(deadline&&performance.now()>=deadline)blank('영상 갱신 대기','새 프레임을 기다리고 있습니다.')},100);
 $('fullscreen').addEventListener('click',async()=>{try{await $('screen').requestFullscreen()}catch{$('detail').textContent='이 브라우저에서 전체 화면을 지원하지 않습니다.'}});
 start();
+async function diagnosticStatus(){
+ try{
+  const response=await fetch('/api/diagnostics',{cache:'no-store',signal:AbortSignal.timeout(3000)});
+  if(!response.ok)throw Error();const d=await response.json(),s=d.scheduler||{},c=d.counts||{};
+  const yes=v=>v===true?'예':v===false?'아니오':'확인 불가';
+  $('diagnosticText').textContent=[d.message||'진단 정보를 읽지 못했습니다.',
+   '진단 버전: '+(d.viewer_revision||'?'),'대기 코드: '+(d.wait_code||'?'),
+   '인식 서비스: PID '+d.observer_pid+' · 실행 '+d.uptime_s+'초',
+   'GPU 공동 사용 설정: '+yes(d.cooperative_enabled),'모델 준비 완료: '+yes(d.cooperative_prepared),
+   '준비 오류: '+(d.preparation_error||'없음'),
+   'GPU 시간표 읽기: '+yes(s.present),'GPU 관측 허용: '+yes(s.enabled),
+   'GPU 정보 경과: '+(s.age_ms??'?')+' ms',
+   '주행 처리 수: '+(s.frames??'?')+' · GPU 대기 초과: '+(s.timeouts??'?'),
+   '주행 GPU 대기: 최근 '+(s.last_wait_ms??'?')+' / 최대 '+(s.max_wait_ms??'?')+' ms',
+   '영상 수신: '+(c.received??'?')+' · 인식 완료: '+(c.processed??'?'),
+   'GPU 양보: '+(c.gpu_deferred??'?')+' · 재연결: '+(c.reconnections??'?')].join('\n');
+ }catch{$('diagnosticText').textContent='진단 정보 연결 실패. 새로고침해 주세요.'}
+}
+$('diagnosticPanel').addEventListener('toggle',()=>{if($('diagnosticPanel').open)diagnosticStatus()});
+$('refreshDiagnostic').addEventListener('click',diagnosticStatus);
 let updateVersion=null,updateBusy=false;
 async function updateStatus(){
  try{

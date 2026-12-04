@@ -1,0 +1,66 @@
+"""Read-only, bounded viewer diagnostics. No GPU calls or service mutations."""
+import math
+import os
+import time
+
+SCHEMA = 'sidevision-viewer-diagnostics-v1'
+MESSAGES = {
+    'receiving': '객체인식 영상을 수신하고 있습니다.',
+    'cooperative_not_configured': '주행모델과 객체인식의 GPU 공동 사용 설정을 확인해야 합니다.',
+    'preparation_failed': '객체인식 모델 초기 준비에 실패했습니다. 아래 진단 정보를 확인해 주세요.',
+    'needs_initial_preparation': '객체인식 모델 초기 준비가 끝나지 않았습니다.',
+    'scheduler_unavailable': '주행모델의 GPU 사용 시간표를 읽을 수 없습니다.',
+    'scheduler_stale': '주행모델의 GPU 상태가 갱신되지 않아 인식을 기다립니다.',
+    'primary_cooldown': '주행모델 응답 지연으로 객체인식이 잠시 쉬고 있습니다.',
+    'gpu_window_wait': '주행모델 처리 사이에 객체인식이 실행될 시간을 기다립니다.',
+    'camera_waiting': '카메라 영상을 기다립니다. 콤마 Offroad 대기 화면에서는 영상이 나오지 않습니다.',
+}
+
+
+def finite(value):
+    return value if type(value) in (float, int) and math.isfinite(value) else None
+
+
+def snapshot(observer, clock=time.monotonic):
+    now = clock()
+    detector = observer.detector
+    cooperative = bool(getattr(observer.args, 'cooperative_schedule', None))
+    prepared = getattr(detector, 'cooperative_prepared', False) is True
+    error = str(observer.preparation_error)[:250] if observer.preparation_error else None
+    state = observer.state
+    scheduler = getattr(detector, 'scheduler', None)
+    raw = {}
+    if cooperative and scheduler is not None:
+        try:
+            # read_state does not reopen the CUDA worker's lock descriptor.
+            value = scheduler.read_state()
+            if isinstance(value, dict): raw = value
+        except (OSError, ValueError, TypeError):
+            pass
+    updated = finite(raw.get('updated'))
+    age = None if updated is None else finite(now - updated)
+    schedule = {
+        'present': bool(raw), 'age_ms': None if age is None else round(age * 1000),
+        'enabled': raw.get('enabled') if type(raw.get('enabled')) is bool else None,
+        'busy': raw.get('busy') if type(raw.get('busy')) is bool else None,
+        **{key: finite(raw.get(key)) for key in ('frames', 'last_wait_ms', 'max_wait_ms', 'timeouts')},
+    }
+    code = state
+    if state == 'driving_model_priority':
+        if not cooperative: code = 'cooperative_not_configured'
+        elif error: code = 'preparation_failed'
+        elif not prepared: code = 'needs_initial_preparation'
+        elif not raw: code = 'scheduler_unavailable'
+        elif age is None or not 0 <= age < 2.5: code = 'scheduler_stale'
+        elif raw.get('enabled') is False: code = 'primary_cooldown'
+        else: code = 'gpu_window_wait'
+    return {
+        'schema': SCHEMA, 'read_only': True, 'viewer_revision': '2026.12.04.3',
+        'state': state, 'wait_code': code,
+        'message': MESSAGES.get(code, str(observer.reason)[:300]),
+        'observer_pid': os.getpid(), 'uptime_s': round(max(0, now - observer.started), 1),
+        'cooperative_enabled': cooperative, 'cooperative_prepared': prepared,
+        'preparation_error': error, 'scheduler': schedule,
+        'counts': {key: finite(observer.counts.get(key)) for key in
+            ('received', 'processed', 'gpu_deferred', 'stale_dropped', 'stream_requests', 'reconnections')},
+    }

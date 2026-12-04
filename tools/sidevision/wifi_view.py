@@ -45,12 +45,13 @@ class Preview:
                  and age is not None and 0 <= age <= .75)
         return {
             'state': state['state'], 'simulation': state.get('simulation', False),
+            'reason': str(state.get('reason', ''))[:300],
             'fresh': fresh, 'age_ms': None if age is None else round(age * 1000),
             'frame': frame if fresh else None,
         }
 
 
-def application(preview, status, installation_root=None, *, comma_endpoint=None, viewer_port=8787):
+def application(preview, status, installation_root=None, *, comma_endpoint=None, viewer_port=8787, diagnostics=None):
     html = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
 
     @web.middleware
@@ -74,6 +75,10 @@ def application(preview, status, installation_root=None, *, comma_endpoint=None,
     app = web.Application(middlewares=[headers], client_max_size=4096)
     app.router.add_get('/', page)
     app.router.add_get('/api/frame', snapshot)
+    async def diagnostic_status(request):
+        value = diagnostics() if diagnostics else {'unavailable': True}
+        return web.json_response(value, dumps=lambda data: json.dumps(data, ensure_ascii=False, allow_nan=False))
+    app.router.add_get('/api/diagnostics', diagnostic_status)
     if comma_endpoint is not None:
         from .viewer_discovery import announce_loop
         async def discovery_lifecycle(app):
@@ -117,9 +122,12 @@ def main():
             runner = None
             try:
                 config = configured_port(settings_root(self.args))
-                status = lambda: {'state': self.state, 'session': self.session_id, 'simulation': self.args.simulation}
+                from .viewer_diagnostics import snapshot as diagnostic_snapshot
+                diagnostics = lambda: diagnostic_snapshot(self)
+                status = lambda: {'state': self.state, 'session': self.session_id,
+                                  'simulation': self.args.simulation, 'reason': diagnostics()['message']}
                 runner = web.AppRunner(application(self.wifi_preview, status, settings_root(self.args),
-                                       comma_endpoint=self.args.endpoint, viewer_port=config['port']),
+                                       comma_endpoint=self.args.endpoint, viewer_port=config['port'], diagnostics=diagnostics),
                                        access_log=None, shutdown_timeout=2)
                 await runner.setup()
                 await web.TCPSite(runner, '0.0.0.0', config['port']).start()
