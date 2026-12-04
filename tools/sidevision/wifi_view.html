@@ -1,132 +1,157 @@
 <!doctype html>
 <html lang="ko">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>젯슨 객체인식</title>
 <style>
-:root{color-scheme:dark;font-family:system-ui,"Malgun Gothic",sans-serif;background:#10171d;color:#e8f0f2}
-*{box-sizing:border-box}body{margin:0}main{max-width:1120px;margin:auto;padding:20px}
-header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}h1{font-size:22px;margin:0}
-button{font:inherit;border:1px solid #3d5059;border-radius:8px;padding:11px 14px;background:#1c2a32;color:inherit;cursor:pointer}
-button:focus-visible{outline:2px solid #81e4bc}
-button:disabled{opacity:.5;cursor:wait}
-#updateProgress{margin-top:16px;border-top:1px solid #3d5059;padding-top:14px}
-#updateMeter{width:100%;height:14px;accent-color:#81e4bc;margin:10px 0}
-#updateTimes{display:flex;gap:8px 18px;flex-wrap:wrap;color:#b9cbd3;font-size:14px}
-#progressNote{font-size:13px;color:#91a9b7;margin-bottom:0}
-#deviceActions{margin-bottom:16px;padding:14px;border:1px solid #3d5059;border-radius:10px}
-#screen{position:relative;background:#070c10;aspect-ratio:16/9;border:1px solid #2e414c;border-radius:12px;overflow:hidden}
-canvas{display:block;width:100%;height:100%;object-fit:contain}#empty{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:20px;color:#b8cbd4}
-#empty[hidden]{display:none}#empty strong{font-size:20px;color:#eef5f6;margin-bottom:8px}
-#screen:fullscreen{border:0;border-radius:0;display:grid;align-content:center}#screen:fullscreen canvas{max-height:100vh}
-.summary{display:flex;align-items:center;gap:18px;flex-wrap:wrap;margin:16px 0;color:#b9cbd3}
-#state{color:#8be4bd;font-weight:600}#detail{min-height:24px;color:#b9cbd3}
-#objects{display:flex;gap:8px;flex-wrap:wrap;padding:0;list-style:none}#objects li{padding:7px 11px;background:#20323b;border-radius:6px}
-#decision{min-height:94px;padding:12px;background:#192831;border-radius:8px;font-size:14px;line-height:1.6}
-#diagnosticPanel{margin-top:18px;padding:14px;border:1px solid #3d5059;border-radius:10px}#diagnosticPanel pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6}
-.note{font-size:13px;color:#91a9b7;margin-top:24px}
-@media(max-width:600px){main{padding:14px}h1{font-size:20px}header button{padding:9px 12px}.summary{gap:10px;font-size:14px}}
+:root{color-scheme:dark;font-family:system-ui,"Malgun Gothic",sans-serif;background:#080d11;color:#e8f0f2}
+*{box-sizing:border-box}[hidden]{display:none!important}html,body{margin:0;width:100%;height:100%;overflow:hidden}
+button{font:inherit;border:1px solid #40535e;border-radius:9px;padding:9px 13px;min-height:44px;background:#182630;color:inherit;cursor:pointer;touch-action:manipulation}
+button:focus-visible{outline:3px solid #81e4bc;outline-offset:2px}button:disabled{opacity:.5;cursor:wait}
+#viewerShell{position:relative;display:flex;flex-direction:column;width:100%;height:100vh;height:100dvh;padding:8px;gap:6px;padding-top:max(8px,env(safe-area-inset-top));padding-bottom:max(6px,env(safe-area-inset-bottom));padding-left:max(8px,env(safe-area-inset-left));padding-right:max(8px,env(safe-area-inset-right));background:#080d11}
+#toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none;min-height:44px}
+h1{font-size:19px;margin:0;white-space:nowrap}#toolbar nav{display:flex;align-items:center;gap:7px}#updateNotice{display:inline-block;background:#9ce7c1;color:#10251c;border-radius:4px;font-size:11px;padding:2px 4px;margin-left:5px}
+#screen{position:relative;flex:1;min-height:0;min-width:0;overflow:hidden;background:#030609;border:1px solid #22343e;border-radius:10px}
+#screen canvas{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain}#overlay{pointer-events:none}
+#empty{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:20px;color:#a9beca;gap:10px}#empty strong{font-size:22px;color:#eff5f8}#empty span{max-width:540px;line-height:1.5}
+#holdNotice{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);max-width:90%;padding:7px 12px;border-radius:8px;background:#101b25e8;color:#e8d69c;font-size:14px;text-align:center;pointer-events:none}
+#statusBar{display:flex;align-items:center;gap:14px;min-height:24px;font-size:13px;color:#a0b5c2;flex:none;white-space:nowrap;overflow:hidden;padding:0 3px}#state{color:#8be4bd;font-weight:600}#state[data-mode="waiting"]{color:#e2ca83}#timing{overflow:hidden;text-overflow:ellipsis}#simulation{margin-left:auto;color:#ffd795}
+#viewerShell.theater{padding:0;gap:0}#viewerShell.theater #screen{border:0;border-radius:0}#viewerShell.theater #toolbar{position:absolute;right:max(10px,env(safe-area-inset-right));top:max(8px,env(safe-area-inset-top));z-index:3;background:#0b141cc9;padding:4px;border-radius:10px}#viewerShell.theater h1{display:none}#viewerShell.theater #statusBar{position:absolute;bottom:0;left:0;right:0;z-index:2;padding:5px 12px;background:#09131cc9;min-height:28px}#viewerShell.theater #holdNotice{bottom:40px}
+#viewerShell:fullscreen{width:100vw;height:100vh}#viewerShell:-webkit-full-screen{width:100vw;height:100vh}
+#management{position:absolute;inset:0;z-index:20;background:#02080bbf;display:flex;justify-content:flex-end;padding:8px}
+.sheet{display:flex;flex-direction:column;min-height:0;width:min(640px,100%);border:1px solid #38505d;background:#101a22;border-radius:12px;box-shadow:0 12px 50px #0008}
+.sheet>header{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid #2c414d;flex:none}.sheet h2{font-size:18px;margin:0}.sheetContent{padding:14px;overflow:auto;overscroll-behavior:contain;min-height:0}
+.panel{padding:14px;border:1px solid #344c59;border-radius:10px;margin:0 0 14px}.panel p{line-height:1.55;overflow-wrap:anywhere}.panel button{margin:3px 4px 3px 0}.panel strong{font-size:17px}
+#updateMeter{display:block;width:100%;height:14px;accent-color:#81e4bc;margin:12px 0}#updateTimes{display:flex;gap:8px 16px;flex-wrap:wrap;color:#bed0da;font-size:14px}#progressNote{font-size:13px;color:#aabdc8;margin-bottom:0}#progressPercent{white-space:nowrap}
+#detail{color:#c4d5df}#objects{display:flex;gap:6px;flex-wrap:wrap;padding:0;list-style:none}#objects li{padding:5px 8px;background:#243844;border-radius:6px;font-size:14px}#decision{font-size:13px;line-height:1.6;color:#aabfcf;overflow-wrap:anywhere}
+#diagnosticPanel summary{cursor:pointer;min-height:30px}#diagnosticPanel pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6}.note{font-size:12px;color:#819ba9;line-height:1.5}
+@media(max-width:480px){h1{font-size:16px}#toolbar button{padding:8px 10px;font-size:14px}#toolbar nav{gap:5px}#statusBar{gap:9px;font-size:12px}#management{padding:4px}.sheetContent{padding:10px}}
+@media(max-height:420px){#viewerShell{padding:4px;gap:3px}#toolbar{min-height:38px}#toolbar button{min-height:38px;padding:6px 10px}h1{font-size:16px}#statusBar{min-height:20px;font-size:12px}}
 </style></head>
-<body><main>
-<header><h1>젯슨 객체인식</h1><button id="fullscreen" type="button">전체 화면</button></header>
-<section id="updates" aria-label="프로그램 업데이트" style="margin-bottom:16px;padding:14px;border:1px solid #3d5059;border-radius:10px">
-<strong id="updateTitle">업데이트 상태 확인 중</strong><p id="updateDetail" role="status"></p>
-<button id="checkUpdate" type="button">새 버전 확인</button>
-<button id="applyUpdate" type="button" hidden>정차 후 업데이트</button>
-<button id="rollbackUpdate" type="button" hidden>이전 버전 복구</button>
-<div id="updateProgress" hidden aria-live="polite">
-<strong id="progressLabel">업데이트 준비 중</strong><span id="progressPercent"></span>
-<progress id="updateMeter" max="100" value="0" aria-label="전체 업데이트 진행률"></progress>
-<div id="updateTimes"><span id="progressElapsed"></span><span id="progressTotal"></span><span id="progressRemaining"></span></div>
-<p id="progressNote"></p>
-</div>
-</section>
-<section id="setupPanel" aria-label="휴대폰 최초 설정" style="margin-bottom:16px;padding:14px;border:1px solid #3d5059;border-radius:10px" hidden>
-<strong id="setupTitle">휴대폰 최초 설정</strong><p id="setupDetail" role="status"></p>
-<button id="installSetup" type="button">최초 설정 설치</button>
-</section>
-<section id="deviceActions" aria-label="젯슨 관리">
-<button id="rebootDevice" type="button" disabled>젯슨 재부팅</button>
-<p id="deviceStatus" role="status">정차·주행보조 해제 상태에서 요청할 수 있습니다.</p>
-</section>
-<section id="viewer">
-<div id="screen"><canvas id="canvas" hidden></canvas><div id="empty"><strong id="emptyTitle">젯슨 연결 중</strong><span id="emptyDetail">인식 영상의 응답을 기다리고 있습니다.</span></div></div>
-<div class="summary"><span id="state" role="status">연결 중</span><span id="timing"></span><span id="simulation"></span></div>
-<div id="detail"></div><ul id="objects"></ul>
-<div id="decision">결합 판단 비교: 영상 대기 중</div>
-<details id="diagnosticPanel"><summary>인식 대기 원인 · 진단 정보</summary><pre id="diagnosticText">진단 정보를 확인합니다.</pre><button id="refreshDiagnostic" type="button">진단 새로고침</button> <button id="saveDiagnostic" type="button" disabled>진단 파일 저장</button></details>
-<p class="note">같은 Wi-Fi에서 젯슨의 인식 결과를 확인하는 화면입니다. 동승자 또는 정차 상태에서 확인해 주세요.</p>
-</section></main>
+<body><main id="viewerShell">
+<header id="toolbar"><h1>젯슨 객체인식</h1><nav aria-label="화면 조작"><button id="fullscreen" type="button" aria-pressed="false">전체 화면</button><button id="openSettings" type="button" aria-controls="management" aria-expanded="false">설정<span id="updateNotice" hidden>새 버전</span></button></nav></header>
+<section id="screen" aria-label="객체인식 영상"><canvas id="canvas" hidden></canvas><canvas id="overlay" hidden></canvas><div id="empty"><strong id="emptyTitle">젯슨 연결 중</strong><span id="emptyDetail">인식 영상의 응답을 기다리고 있습니다.</span></div><div id="holdNotice" role="status" hidden></div></section>
+<div id="statusBar"><span id="state" role="status">연결 중</span><span id="timing"></span><span id="simulation"></span></div>
+<div id="management" hidden><section class="sheet" role="dialog" aria-modal="true" aria-labelledby="settingsHeading"><header><h2 id="settingsHeading">설정 · 업데이트</h2><button id="closeSettings" type="button">영상으로</button></header><div class="sheetContent">
+<section id="updates" class="panel" aria-label="앱 업데이트"><strong id="updateTitle">업데이트 상태 확인 중</strong><p id="updateDetail" role="status"></p><button id="checkUpdate" type="button">새 버전 확인</button><button id="applyUpdate" type="button" hidden>정차 후 업데이트</button><button id="rollbackUpdate" type="button" hidden>이전 버전 복구</button></section>
+<section id="updateProgress" class="panel" hidden aria-live="polite"><strong id="progressLabel">작업 준비 중</strong><span id="progressPercent"></span><progress id="updateMeter" max="100" value="0" aria-label="전체 작업 진행률"></progress><div id="updateTimes"><span id="progressElapsed"></span><span id="progressTotal"></span><span id="progressRemaining"></span></div><p id="progressNote"></p></section>
+<section id="setupPanel" class="panel" aria-label="관리자 설정" hidden><strong id="setupTitle">휴대폰 최초 설정</strong><p id="setupDetail" role="status"></p><button id="installSetup" type="button">최초 설정 설치</button></section>
+<section id="deviceActions" class="panel" aria-label="젯슨 관리"><button id="rebootDevice" type="button" disabled>젯슨 재부팅</button><p id="deviceStatus" role="status">정차·주행보조 해제 상태에서 요청할 수 있습니다.</p></section>
+<section class="panel"><strong>인식 상세</strong><p id="detail">영상 대기 중</p><ul id="objects"></ul><div id="decision">결합 판단 비교: 영상 대기 중</div></section>
+<details id="diagnosticPanel" class="panel"><summary>인식 대기 원인 · 진단 정보</summary><pre id="diagnosticText">진단 정보를 확인합니다.</pre><button id="refreshDiagnostic" type="button">진단 새로고침</button><button id="saveDiagnostic" type="button" disabled>진단 파일 저장</button></details>
+<p class="note">동승자 또는 정차 상태에서 확인해 주세요. 프레임이 늦어지면 마지막 영상을 유지하며 오래된 인식 박스는 지웁니다. 화면 버전 2026.12.04.8.</p>
+</div></section></div>
+</main>
 <script>
 'use strict';
-const $=id=>document.getElementById(id),canvas=$('canvas'),ctx=canvas.getContext('2d');
-const states={starting:'인식 준비 중',receiving:'객체인식 수신 중',camera_waiting:'카메라 대기 중',
-vision_disabled:'Carrot Vision 꺼짐',driving_model_priority:'주행모델 처리 대기 중',
-connecting:'콤마 영상 연결 중',connection_waiting:'콤마 재연결 중',stream_busy:'콤마 영상 사용 중',
-stopped:'인식 서비스 종료',failed:'인식 서비스 확인 필요',storage_limit:'기록 저장 공간 확인 필요'};
-let generation=0,deadline=0;
-// Remove credentials stored by older viewer versions; no code is needed now.
+const UI_VERSION='2026.12.04.8';
+const $=id=>document.getElementById(id),canvas=$('canvas'),ctx=canvas.getContext('2d'),overlay=$('overlay'),boxes=overlay.getContext('2d');
+const states={starting:'인식 준비 중',receiving:'객체인식',camera_waiting:'카메라 대기 중',vision_disabled:'Carrot Vision 꺼짐',driving_model_priority:'주행모델 처리 대기 중',connecting:'콤마 영상 연결 중',connection_waiting:'콤마 재연결 중',stream_busy:'콤마 영상 사용 중',stopped:'인식 서비스 종료',failed:'인식 서비스 확인 필요',storage_limit:'기록 저장 공간 확인 필요'};
+let generation=0,deadline=0,hasImage=false,lastFrameKey=null,lastImageAt=null,heldReason='',networkConnected=true,fullWindow=false,reloading=false;
 try{sessionStorage.removeItem('jetson-view-code')}catch{}
 if(location.hash)history.replaceState(null,'',location.pathname);
+function clearDetections(){
+ deadline=0;boxes.clearRect(0,0,overlay.width,overlay.height);overlay.hidden=true;
+ $('detail').textContent='새 인식 결과를 기다립니다.';$('objects').replaceChildren();
+ $('decision').textContent='결합 판단 비교: 새 결과 대기 중';
+}
+function renderContinuity(){
+ if(!hasImage)return;
+ const now=performance.now();
+ if(deadline&&now>=deadline)clearDetections();
+ const age=Math.max(0,now-lastImageAt);
+ // Short inference gaps never hide the image or alternate full-page messages.
+ const delayed=!networkConnected||age>=1500;
+ $('holdNotice').hidden=!delayed;
+ $('holdNotice').textContent=!networkConnected?'재연결 중 · 마지막 영상':heldReason?'영상 대기 · 마지막 영상':'영상 갱신 대기 · 마지막 영상';
+ $('state').textContent=delayed?'영상 대기':'객체인식';$('state').dataset.mode=delayed?'waiting':'receiving';
+ $('timing').textContent=delayed?'마지막 영상 '+Math.floor(age/1000)+'초 전':'영상 표시 중';
+}
 function blank(title,description){
- deadline=0;canvas.hidden=true;ctx.clearRect(0,0,canvas.width,canvas.height);$('empty').hidden=false;
- $('emptyTitle').textContent=title;$('emptyDetail').textContent=description;$('state').textContent=title;
- $('timing').textContent='';$('detail').textContent='';$('objects').replaceChildren();
- $('decision').textContent='결합 판단 비교: 영상 대기 중';
+ heldReason=description||title;clearDetections();
+ if(hasImage){renderContinuity();return}
+ canvas.hidden=true;$('empty').hidden=false;$('holdNotice').hidden=true;
+ $('emptyTitle').textContent=title;$('emptyDetail').textContent=description;$('state').textContent=title;$('state').dataset.mode='waiting';$('timing').textContent='';
 }
-function start(){
- const mine=++generation;blank('젯슨 연결 중','인식 영상의 응답을 기다리고 있습니다.');poll(mine);
-}
+function start(){const mine=++generation;blank('젯슨 연결 중','인식 영상의 응답을 기다리고 있습니다.');poll(mine)}
 async function draw(data,mine,arrived){
  const f=data.frame;
- if(!data.fresh||!f){blank(states[data.state]||'인식 영상 대기 중',data.reason||(data.state==='receiving'?'최근 영상이 멈춰 새 프레임을 기다립니다.':'새 인식 결과가 들어오면 자동으로 표시됩니다.'));return}
- const image=new Image();image.src='data:image/jpeg;base64,'+f.jpeg;await image.decode();
- if(mine!==generation)return;
- const until=arrived+Math.max(0,750-data.age_ms);
- if(performance.now()>=until){blank('영상 갱신 대기','새 프레임을 기다리고 있습니다.');return}
- const width=Math.min(f.width,960),height=Math.round(f.height*width/f.width);
- canvas.width=width;canvas.height=height;ctx.save();ctx.scale(width/f.width,height/f.height);
- ctx.drawImage(image,0,0,f.width,f.height);
- ctx.lineWidth=Math.max(2,f.width/420);ctx.font=Math.max(18,f.width/50)+'px sans-serif';
- for(const d of f.detections){
-  const [x,y,right,bottom]=d.box;
-  ctx.strokeStyle='#81f6b2';ctx.strokeRect(x,y,right-x,bottom-y);
-  const label=d.label+' '+Math.round(d.confidence*100)+'%',textY=Math.max(24,y-6);
-  const tw=ctx.measureText(label).width;ctx.fillStyle='#102c24';ctx.fillRect(x,textY-25,tw+8,30);
-  ctx.fillStyle='#afffd0';ctx.fillText(label,x+4,textY);
+ if(!data.fresh||!f){blank(states[data.state]||'인식 영상 대기 중',data.reason||'새 프레임을 기다립니다.');return}
+ const age=Number.isFinite(data.age_ms)&&data.age_ms>=0?data.age_ms:Infinity;
+ const key=f.session+':'+f.index;
+ if(key!==lastFrameKey){
+  const image=new Image();image.src='data:image/jpeg;base64,'+f.jpeg;await image.decode();
+  if(mine!==generation)return;
+  const width=Math.min(f.width,960),height=Math.round(f.height*width/f.width);
+  canvas.width=width;canvas.height=height;overlay.width=width;overlay.height=height;
+  ctx.drawImage(image,0,0,width,height);lastFrameKey=key;hasImage=true;
+  // Do not rejuvenate a repeated response. Its timestamp remains the source age.
+  lastImageAt=arrived-age;canvas.hidden=false;$('empty').hidden=true;
  }
- ctx.restore();canvas.hidden=false;$('empty').hidden=true;deadline=until;
- $('state').textContent='객체인식 수신 중';$('timing').textContent='젯슨 수신 후 '+Math.round(data.age_ms)+' ms';
+ heldReason='';const until=Math.min(lastImageAt+750,arrived+Math.max(0,750-age));
+ if(performance.now()>=until){clearDetections();renderContinuity();return}
+ boxes.clearRect(0,0,overlay.width,overlay.height);boxes.save();boxes.scale(overlay.width/f.width,overlay.height/f.height);
+ boxes.lineWidth=Math.max(2,f.width/420);boxes.font=Math.max(18,f.width/50)+'px sans-serif';
+ for(const d of f.detections){
+  const [x,y,right,bottom]=d.box;boxes.strokeStyle='#81f6b2';boxes.strokeRect(x,y,right-x,bottom-y);
+  const label=d.label+' '+Math.round(d.confidence*100)+'%',textY=Math.max(24,y-6),tw=boxes.measureText(label).width;
+  boxes.fillStyle='#102c24';boxes.fillRect(x,textY-25,tw+8,30);boxes.fillStyle='#afffd0';boxes.fillText(label,x+4,textY);
+ }
+ boxes.restore();overlay.hidden=!f.detections.length;deadline=until;
  $('detail').textContent=f.detections.length?f.detections.length+'개 객체 · 인식 처리 '+Math.round(f.processing_ms)+' ms':'현재 프레임의 검출 객체 없음';
- $('objects').replaceChildren(...f.detections.slice(0,20).map(d=>{
-  const li=document.createElement('li');li.textContent=d.label+' '+Math.round(d.confidence*100)+'%';return li;
- }));
+ $('objects').replaceChildren(...f.detections.slice(0,20).map(d=>{const li=document.createElement('li');li.textContent=d.label+' '+Math.round(d.confidence*100)+'%';return li}));
  const s=f.shadow_decision;
- if(s?.available){
-  const b=s.native_plan_baseline,c=s.native_plan_candidate;
-  $('decision').textContent='병행 계산 · 차량 제어 미적용 | 가감속 '+b.acceleration_mps2.toFixed(3)+' → '+c.acceleration_mps2.toFixed(3)+' m/s² | 곡률 '+b.curvature_per_m.toFixed(5)+' → '+c.curvature_per_m.toFixed(5)+' /m | '+(s.candidate_compared?'결합 후보 계산됨':'후보 제외: '+s.reason)+' | CPU '+s.cpu_compute_ms.toFixed(1)+' ms. 원본 프레임의 경로 계산 비교이며 실제 조향각·현재 제어 명령이 아닙니다.';
+ if(s?.available){const b=s.native_plan_baseline,c=s.native_plan_candidate;
+  $('decision').textContent='병행 계산 · 차량 제어 미적용 | 가감속 '+b.acceleration_mps2.toFixed(3)+' → '+c.acceleration_mps2.toFixed(3)+' m/s² | 곡률 '+b.curvature_per_m.toFixed(5)+' → '+c.curvature_per_m.toFixed(5)+' /m | '+(s.candidate_compared?'결합 후보 계산됨':'후보 제외: '+s.reason)+' | CPU '+s.cpu_compute_ms.toFixed(1)+' ms.';
  }else $('decision').textContent='결합 판단 비교 대기: '+(s?.reason||'설정 없음')+' · 차량 제어 미적용';
+ renderContinuity();
 }
 async function poll(mine){
  while(mine===generation){
   const started=performance.now(),controller=new AbortController(),timer=setTimeout(()=>controller.abort(),2500);
   try{
-   const response=await fetch('/api/frame',{cache:'no-store',signal:controller.signal});
-   if(mine!==generation)return;
+   const response=await fetch('/api/frame',{cache:'no-store',signal:controller.signal});if(mine!==generation)return;
    if(!response.ok)throw Error('HTTP '+response.status);
-   const data=await response.json(),arrived=performance.now();
-   if(mine!==generation)return;
-   $('simulation').textContent=data.simulation?'시험 영상':'';
-   // Include request transit time to avoid showing an old result as current.
-   data.age_ms=(data.age_ms??0)+(arrived-started);
-   await draw(data,mine,arrived);
-  }catch(error){if(mine===generation)blank('젯슨 재연결 중','같은 Wi-Fi 연결을 확인해 주세요. 자동으로 다시 시도합니다.')}
+   const data=await response.json(),arrived=performance.now();if(mine!==generation)return;
+   networkConnected=true;$('simulation').textContent=data.simulation?'시험 영상':'';
+   data.age_ms=(data.age_ms??0)+(arrived-started);await draw(data,mine,arrived);
+  }catch(error){if(mine===generation){networkConnected=false;blank('젯슨 재연결 중','연결이 돌아오면 자동으로 다시 표시합니다.')}}
   finally{clearTimeout(timer)}
   await new Promise(resolve=>setTimeout(resolve,Math.max(100,350-(performance.now()-started))));
  }
 }
-setInterval(()=>{if(deadline&&performance.now()>=deadline)blank('영상 갱신 대기','새 프레임을 기다리고 있습니다.')},100);
-$('fullscreen').addEventListener('click',async()=>{try{await $('screen').requestFullscreen()}catch{$('detail').textContent='이 브라우저에서 전체 화면을 지원하지 않습니다.'}});
+setInterval(renderContinuity,100);
+function nativeFullscreen(){return document.fullscreenElement||document.webkitFullscreenElement}
+function refreshFullscreen(){
+ if(nativeFullscreen())fullWindow=false;
+ const active=Boolean(nativeFullscreen())||fullWindow;$('viewerShell').classList.toggle('theater',active);
+ $('fullscreen').textContent=active?'전체 화면 닫기':'전체 화면';$('fullscreen').setAttribute('aria-pressed',String(active));
+}
+async function toggleFullscreen(){
+ if(nativeFullscreen()||fullWindow){
+  fullWindow=false;const exit=document.exitFullscreen||document.webkitExitFullscreen;
+  if(nativeFullscreen()&&exit){try{await exit.call(document)}catch{}}
+ }else{
+  fullWindow=true;refreshFullscreen();const shell=$('viewerShell'),request=shell.requestFullscreen||shell.webkitRequestFullscreen;
+  if(request){try{await request.call(shell);if(nativeFullscreen())fullWindow=false}catch{/* Keep the viewport-fit fallback. */}}
+ }
+ refreshFullscreen();
+}
+function setManagement(open){$('management').hidden=!open;$('openSettings').setAttribute('aria-expanded',String(open));(open?$('closeSettings'):$('openSettings')).focus()}
+$('fullscreen').addEventListener('click',toggleFullscreen);
+$('openSettings').addEventListener('click',()=>setManagement(true));$('closeSettings').addEventListener('click',()=>setManagement(false));
+$('management').addEventListener('click',event=>{if(event.target===$('management'))setManagement(false)});
+document.addEventListener('fullscreenchange',refreshFullscreen);document.addEventListener('webkitfullscreenchange',refreshFullscreen);
+document.addEventListener('keydown',event=>{
+ if(event.key==='Escape'){if(!$('management').hidden){setManagement(false);event.preventDefault()}else if(fullWindow){fullWindow=false;refreshFullscreen()}}
+ if(event.key==='Tab'&&!$('management').hidden){const buttons=[...$('management').querySelectorAll('button:not([disabled]):not([hidden]),summary')].filter(e=>e.getClientRects().length),first=buttons[0],last=buttons[buttons.length-1];
+  if(event.shiftKey&&document.activeElement===first){last.focus();event.preventDefault()}else if(!event.shiftKey&&document.activeElement===last){first.focus();event.preventDefault()}}
+});
+function checkPageVersion(version,updating){
+ if(reloading||updating||typeof version!=='string'||!/^\d{4}\.\d{2}\.\d{2}\.\d+$/.test(version)||version===UI_VERSION)return;
+ reloading=true;const url=new URL(location.href);url.searchParams.set('ui',version);location.replace(url.toString());
+}
 start();
+
 let lastDiagnostic=null;
 async function diagnosticStatus(){
  try{
@@ -135,7 +160,7 @@ async function diagnosticStatus(){
   lastDiagnostic=d;$('saveDiagnostic').disabled=false;
   const yes=v=>v===true||v===1?'예':v===false||v===0?'아니오':'확인 불가',r=d.raw_schedule||{},dev=d.comma||{},svc=d.service||{},mem=d.memory_events||{};
   const mib=v=>v!=null&&Number.isFinite(Number(v))?Math.round(Number(v)/1048576)+' MiB':'확인 불가';
-  $('diagnosticText').textContent=[d.message||'진단 정보를 읽지 못했습니다.',
+  $('diagnosticText').textContent=[d.message||states[d.state]||'진단 상태 확인 중',
    '진단 버전: '+(d.viewer_revision||'?'),'대기 코드: '+(d.wait_code||'?'),
    '인식 서비스: PID '+d.observer_pid+' · 실행 '+d.uptime_s+'초',
    'GPU 공동 사용 설정: '+yes(d.cooperative_enabled),'모델 준비 완료: '+yes(d.cooperative_prepared),
@@ -156,7 +181,7 @@ async function diagnosticStatus(){
    '서비스 메모리: '+mib(svc.MemoryCurrent)+' / 제한 '+mib(svc.MemoryMax),
    '메모리 부족 종료: '+(mem.oom_kill??'확인 불가'),
    '최근 인식 서비스 기록:',...(d.recent_service_events||[]).slice(-6).map(e=>e.message)].join('\n');
-  if(d.resident?.enabled)$('diagnosticText').textContent+='\n모델 서비스: PID '+(d.resident.worker_pid??'?')+' · '+(d.resident.error||d.resident.reason||'연결 확인 중');
+  if(d.resident?.enabled)$('diagnosticText').textContent+='\n모델 서비스: PID '+(d.resident.worker_pid??'?')+' · '+(d.resident.error||d.resident.reason||(d.cooperative_prepared?'모델 준비 완료':'연결 확인 중'));
   if(lastSetup?.error)$('diagnosticText').textContent+='\n최초 설정: '+lastSetup.error+'\n'+(lastSetup.detail||'');
  }catch{$('diagnosticText').textContent='진단 정보 연결 실패. 새로고침해 주세요.'}
 }
@@ -172,11 +197,11 @@ function renderProgress(){
  $('updateProgress').hidden=false;
  const running=p.state==='running',advance=running?Math.max(0,(performance.now()-progressArrived)/1000):0;
  const percent=p.state==='complete'?100:Math.min(99,Math.max(0,Number(p.percent)||0));
- $('progressLabel').textContent=(p.action==='setup'?'설정: ':'업데이트: ')+(p.label||'상태 확인 중');
+ $('progressLabel').textContent=(p.action==='setup'?'관리자 설정: ':'앱 업데이트: ')+(p.label||'상태 확인 중');
  $('progressPercent').textContent=' · '+Math.floor(percent)+'%';$('updateMeter').value=percent;
  $('progressElapsed').textContent='걸린 시간 '+duration((p.elapsed_s||0)+advance);
  const remaining=progressConnected&&p.remaining_s!=null&&advance<=p.remaining_s+3?Math.max(0,p.remaining_s-advance):null;
- $('progressTotal').textContent=p.state==='complete'?'총 '+duration(p.elapsed_s):'예상 총 '+(!progressConnected||p.estimated_total_s==null?'계산 중':'약 '+duration(p.estimated_total_s));
+ $('progressTotal').textContent=['failed','interrupted'].includes(p.state)?'':p.state==='complete'?'총 '+duration(p.elapsed_s):'예상 총 '+(!progressConnected||p.estimated_total_s==null?'계산 중':'약 '+duration(p.estimated_total_s));
  $('progressRemaining').textContent=running?'남은 시간 '+(remaining==null?'계산 중':'약 '+duration(remaining)):'';
  $('progressNote').textContent=!progressConnected&&running?'젯슨 재연결 중 · 마지막 진행 상태를 표시합니다.':
   p.state==='failed'?(p.error||'작업이 중단됐습니다.'):p.state==='interrupted'?'작업 중단 또는 젯슨 재부팅을 확인했습니다. 현재 상태를 다시 확인하세요.':
@@ -190,8 +215,9 @@ async function updateStatus(){
   const response=await fetch('/api/update',{cache:'no-store',signal:AbortSignal.timeout(5000)});
   if(!response.ok)throw Error();const data=await response.json();
   if(data.unavailable){$('updateTitle').textContent='업데이트 서비스 준비 중';progressConnected=false;renderProgress();return}
-  progressConnected=true;if(data.progress){lastProgress=data.progress;progressArrived=performance.now()}renderProgress();
+  progressConnected=true;lastProgress=data.progress||null;progressArrived=performance.now();renderProgress();
   updateVersion=data.version;updateBusy=Boolean(data.updating);
+  $('updateNotice').hidden=!data.available;checkPageVersion(data.installed,updateBusy);
   $('updateTitle').textContent=updateBusy?(setupBusy?'설정 처리 중':data.operation?.action==='check'&&data.operation.state==='running'?'새 버전 확인 중':'업데이트 적용 중'):data.available?'새 버전이 있습니다':data.check&&!data.check.error?'최신 프로그램 사용 중':'새 버전 확인 필요';
   const result=data.last_result;
   $('updateDetail').textContent=(data.installed?'설치 버전 '+data.installed+' · ':'')+
@@ -252,4 +278,5 @@ async function setupAction(action){
 $('installSetup').addEventListener('click',()=>setupAction('install'));
 $('rebootDevice').addEventListener('click',()=>setupAction('reboot'));
 setInterval(setupStatus,3000);setupStatus();
+
 </script></body></html>
