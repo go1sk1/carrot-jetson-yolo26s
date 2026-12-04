@@ -35,7 +35,7 @@ CHANNEL_URL = BASE_URL + 'updates/channel.json'
 MAX_BYTES = 8 << 20
 VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 PLATFORM = {'architecture': 'aarch64', 'l4t': '36.4.7', 'python': '3.10'}
-MANAGER_VERSION = '2026.12.04.mobile2'
+MANAGER_VERSION = '2026.12.04.mobile3'
 MAINTENANCE_URL = 'http://192.168.60.1:7000/api/sidevision/maintenance'
 
 
@@ -43,6 +43,30 @@ class UpdateBlocked(RuntimeError):
     def __init__(self, code, message):
         self.code = code
         super().__init__(message)
+
+
+def vehicle_signal_problem(name, row):
+    """Explain the failed original fact; diagnostics never substitute a value."""
+    labels = {'carState': '차량 속도', 'selfdriveState': '주행보조 상태', 'carControl': '제어 상태'}
+    if not isinstance(row, dict):
+        return labels[name] + ': 상태 응답 형식 오류'
+    reasons = []
+    if row.get('subscribed') is False:
+        reasons.append('콤마 수신 항목 누락 — sidevision-review 업데이트 필요')
+    elif row.get('seen') is not True:
+        reasons.append('아직 수신하지 못함')
+    else:
+        if row.get('valid') is not True:
+            reasons.append('콤마가 유효하지 않은 신호로 보고함')
+        if row.get('alive') is not True:
+            reasons.append('수신 중단')
+        for key, label in [('receive_age_ms', '마지막 수신'), ('event_age_ms', '신호 생성')]:
+            value = row.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                reasons.append(label + ' 시각 없음')
+            elif not 0 <= value < 250:
+                reasons.append(label + ' 경과 ' + format(value, '.1f') + 'ms')
+    return labels[name] + ' (' + name + '): ' + ', '.join(reasons or ['상태를 확인할 수 없음'])
 
 
 def maintenance_facts(body, nonce):
@@ -55,12 +79,20 @@ def maintenance_facts(body, nonce):
     if device.get('is_offroad') is not False or device.get('is_onroad') is not True:
         raise UpdateBlocked('unknown_vehicle_mode', '차량 작동 상태를 확인할 수 없습니다.')
     services = body.get('services', {})
+    if not isinstance(services, dict):
+        raise UpdateBlocked('invalid_vehicle_state', '차량 상태 응답을 확인할 수 없습니다.')
+    failures = []
     for name in ('carState', 'selfdriveState', 'carControl'):
         row = services.get(name, {})
+        if not isinstance(row, dict):
+            failures.append(vehicle_signal_problem(name, row))
+            continue
         ages = [row.get('receive_age_ms'), row.get('event_age_ms')]
         if (any(row.get(key) is not True for key in ('seen', 'valid', 'alive')) or
                 any(type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age < 250 for age in ages)):
-            raise UpdateBlocked('stale_vehicle_state', '차량 속도·주행보조 상태가 최신인지 확인되지 않습니다.')
+            failures.append(vehicle_signal_problem(name, row))
+    if failures:
+        raise UpdateBlocked('stale_vehicle_state', '차량 상태 확인 실패 — ' + '; '.join(failures))
     car = services['carState'].get('values', {})
     speed = car.get('vEgo')
     if (car.get('standstill') is not True or car.get('gasPressed') is not False or

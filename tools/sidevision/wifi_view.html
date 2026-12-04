@@ -148,7 +148,8 @@ document.addEventListener('keydown',event=>{
 });
 function checkPageVersion(version,updating){
  if(reloading||updating||typeof version!=='string'||!/^\d{4}\.\d{2}\.\d{2}\.\d+$/.test(version)||version===UI_VERSION)return;
- reloading=true;const url=new URL(location.href);url.searchParams.set('ui',version);location.replace(url.toString());
+ const url=new URL(location.href);if(url.searchParams.get('ui')===version)return;
+ reloading=true;url.searchParams.set('ui',version);location.replace(url.toString());
 }
 start();
 
