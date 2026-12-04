@@ -35,7 +35,7 @@ CHANNEL_URL = BASE_URL + 'updates/channel.json'
 MAX_BYTES = 8 << 20
 VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 PLATFORM = {'architecture': 'aarch64', 'l4t': '36.4.7', 'python': '3.10'}
-MANAGER_VERSION = '2026.12.04.mobile1'
+MANAGER_VERSION = '2026.12.04.mobile2'
 MAINTENANCE_URL = 'http://192.168.60.1:7000/api/sidevision/maintenance'
 
 
@@ -98,7 +98,7 @@ def maintenance_sample():
                 return 'offroad_legacy'
             except Exception:
                 raise UpdateBlocked('comma_update_required', '정차 중 Onroad 업데이트에는 콤마의 유지보수 상태 기능도 필요합니다.') from error
-        raise UpdateBlocked('vehicle_state_unavailable', '콤마 차량 상태를 읽을 수 없습니다. USB 연결을 확인하세요.') from error
+        raise UpdateBlocked('vehicle_api_error', '콤마 상태 확인 기능이 오류를 반환했습니다 (HTTP '+str(error.code)+'). 콤마 sidevision-review를 최신으로 업데이트해 주세요.') from error
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         raise UpdateBlocked('vehicle_state_unavailable', '콤마 차량 상태를 읽을 수 없습니다. USB 연결을 확인하세요.') from error
 
@@ -159,6 +159,124 @@ def read_json(path, limit=MAX_BYTES):
     return json.loads(data)
 
 
+PHASES = {
+    'update': [('admission','정차 상태 확인',0,3,3),('metadata','새 버전 확인',3,5,1),
+        ('download','다운로드',5,60,3),('verify','서명·파일 검증',60,65,1),
+        ('stage','설치 파일 준비',65,85,4),('activate','인식 앱 전환',85,90,3),
+        ('health','화면 재연결 확인',90,99,8),('finalize','완료 기록',99,100,1)],
+    'rollback': [('admission','정차 상태 확인',0,10,3),('verify','복구 파일 검증',10,65,1),
+        ('activate','이전 인식 앱 전환',65,85,3),('health','화면 재연결 확인',85,99,8),('finalize','완료 기록',99,100,1)],
+    'setup': [('verify','설치 상태 확인',0,20,2),('admission','정차 상태 확인',20,30,3),
+        ('backup','기존 설정 보관',30,40,1),('install','설정 파일 적용',40,85,2),
+        ('service','업데이트 서비스 확인',85,99,3),('finalize','완료 기록',99,100,1)],
+}
+
+
+def process_identity(pid):
+    """Linux start ticks, so a reused PID cannot keep old progress 'running'."""
+    try:
+        raw=(Path('/proc')/str(pid)/'stat').read_text()
+        return raw.rsplit(')',1)[1].split()[19]
+    except (OSError,IndexError,ValueError):
+        return None
+
+
+class Progress:
+    """Completed bytes/files plus weighted stages; estimates are never deadlines."""
+    def __init__(self, root, action, clock=time.monotonic):
+        import fcntl
+        self.lock=plain(home(root)/'progress.lock').open('a')
+        try:
+            os.fchmod(self.lock.fileno(),0o644)
+            fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BaseException:
+            self.lock.close();raise
+        self.root,self.action,self.clock=root,action,clock
+        self.phases=PHASES[action];self.started=clock();self.phase_started=self.started
+        self.index=0;self.fraction=0.;self.percent=0.;self.last_emit=-math.inf
+        self.durations={};self.history={};self.run_id=uuid.uuid4().hex
+        self.pid=os.getpid();self.identity=process_identity(self.pid);self.boot=boot_id()
+        try:
+            value=read_json(home(root)/'progress-timing.json',65536).get(action,{})
+            if isinstance(value,dict):self.history={k:v for k,v in value.items() if type(v) in (int,float) and math.isfinite(v) and .05<=v<=300}
+        except (OSError,ValueError,TypeError,AttributeError):pass
+        self.step(self.phases[0][0],force=True)
+
+    def expected(self, phase):
+        value=self.history.get(phase[0],phase[4])
+        return value if type(value) in (int,float) and math.isfinite(value) and .05<=value<=300 else phase[4]
+
+    def step(self, key, completed=0, total=None, force=False):
+        now=self.clock();index=next(i for i,p in enumerate(self.phases) if p[0]==key)
+        if index<self.index:raise ValueError('Progress phase moved backwards')
+        if index!=self.index:
+            self.durations[self.phases[self.index][0]]=max(0,now-self.phase_started)
+            self.index=index;self.phase_started=now;self.fraction=0.;force=True
+        fraction=0. if total is None or total<=0 else min(1.,max(0.,completed/total))
+        self.fraction=max(self.fraction,fraction)
+        phase=self.phases[self.index]
+        self.percent=max(self.percent,min(99.,phase[2]+(phase[3]-phase[2])*self.fraction))
+        if force or now-self.last_emit>=.35:
+            elapsed=max(0,now-self.started);phase_elapsed=max(0,now-self.phase_started)
+            basis='history' if self.history else 'initial_estimate'
+            duration=self.expected(phase)
+            if .1<=self.fraction<1 and phase_elapsed>=.1:
+                duration=phase_elapsed/self.fraction;basis='measured_rate'
+            remaining=(max(0,duration-phase_elapsed)+sum(self.expected(p) for p in self.phases[self.index+1:]))
+            if phase_elapsed>duration*1.5+3 and self.fraction==0:remaining=None
+            record={'schema':1,'id':self.run_id,'action':self.action,'state':'running',
+                'phase':key,'label':phase[1],'percent':round(self.percent,1),'completed':completed,'total':total,
+                'elapsed_s':round(elapsed,1),'remaining_s':None if remaining is None else round(remaining,1),
+                'estimated_total_s':None if remaining is None else round(elapsed+remaining,1),
+                'estimate_basis':basis,'started_monotonic':self.started,'updated_monotonic':now,
+                'boot_id':self.boot,'pid':self.pid,'process_identity':self.identity}
+            durable(home(self.root)/'progress.json',record);self.last_emit=now
+
+    def finish(self, error=None):
+        try:
+            now=self.clock();record=read_json(home(self.root)/'progress.json',65536)
+            if record.get('id')!=self.run_id:raise RuntimeError('Progress belongs to another operation')
+            elapsed=max(0,now-self.started)
+            record.update(state='failed' if error else 'complete',percent=self.percent if error else 100,
+                elapsed_s=round(elapsed,1),remaining_s=None if error else 0,estimated_total_s=None if error else round(elapsed,1),
+                updated_monotonic=now,label='중단됨' if error else '완료',error=str(error)[:400] if error else None)
+            durable(home(self.root)/'progress.json',record)
+            if not error:
+                self.durations[self.phases[self.index][0]]=max(.05,now-self.phase_started)
+                try:
+                    try:history=read_json(home(self.root)/'progress-timing.json',65536)
+                    except (OSError,ValueError):history={}
+                    if not isinstance(history,dict):history={}
+                    history[self.action]={k:round(min(300,max(.05,(self.history.get(k,v)+v)/2)),3) for k,v in self.durations.items()}
+                    durable(home(self.root)/'progress-timing.json',history)
+                except OSError:
+                    # Optional timing history cannot turn a completed update
+                    # into a failed installation. Do not retry another route.
+                    pass
+        finally:
+            self.lock.close()
+
+
+def progress_status(root, clock=time.monotonic):
+    try:
+        result=read_json(home(root)/'progress.json',65536)
+        if result.get('schema')!=1:return None
+        if result.get('state')=='running':
+            same=(result.get('boot_id')==boot_id() and result.get('process_identity') is not None and
+                  process_identity(result.get('pid'))==result['process_identity'])
+            if same:
+                now=clock();delta=max(0,now-result['updated_monotonic'])
+                result['elapsed_s']=round(max(0,now-result['started_monotonic']),1)
+                remaining=result.get('remaining_s')
+                result['remaining_s']=None if remaining is None or delta>remaining+3 else round(max(0,remaining-delta),1)
+                result['estimated_total_s']=None if result['remaining_s'] is None else round(result['elapsed_s']+result['remaining_s'],1)
+            else:
+                result.update(state='interrupted',label='작업 중단 · 상태 확인 필요',remaining_s=None,estimated_total_s=None)
+        return {k:v for k,v in result.items() if k not in ('pid','process_identity','boot_id','started_monotonic','updated_monotonic')}
+    except (OSError,ValueError,TypeError,KeyError):
+        return None
+
+
 def decode_release(data):
     if len(data) > MAX_BYTES: raise ValueError('Oversized release')
     if data.startswith(b'\x1f\x8b'):
@@ -217,10 +335,18 @@ def checked_url(url):
     return url
 
 
-def fetch(url, limit):
+def fetch(url, limit, progress=None):
     checked_url(url)
     with urllib.request.urlopen(url, timeout=20) as response:
-        checked_url(response.url); data = response.read(limit + 1)
+        checked_url(response.url)
+        if progress is None:data = response.read(limit + 1)
+        else:
+            data=bytearray()
+            while len(data)<=limit:
+                chunk=response.read(min(65536,limit+1-len(data)))
+                if not chunk:break
+                data.extend(chunk);progress(len(data),limit)
+            data=bytes(data)
     if len(data) > limit: raise ValueError('Oversized update download')
     return data
 
@@ -288,7 +414,7 @@ def verified_folder(root, version, key=PUBLIC_KEY):
     return target, body
 
 
-def stage(root, envelope, key=PUBLIC_KEY):
+def stage(root, envelope, key=PUBLIC_KEY, progress=None):
     body, files = validate_release(envelope, key)
     requirements = 'tools/sidevision/requirements-live.txt'
     def dependencies(data):
@@ -298,10 +424,13 @@ def stage(root, envelope, key=PUBLIC_KEY):
     target = folder(root, body['version'])
     if target.exists():
         if read_json(target / 'release.json') != envelope: raise ValueError('Release version conflict')
-        verified_folder(root, body['version'], key); return body
+        verified_folder(root, body['version'], key)
+        if progress:progress.step('stage',1,1,force=True)
+        return body
     temporary = plain(home(root) / 'releases' / ('staging-' + uuid.uuid4().hex)); temporary.mkdir()
-    for n, data in files.items():
+    for index,(n, data) in enumerate(files.items(),1):
         path = temporary / n; path.parent.mkdir(parents=True, exist_ok=True); durable(path, data)
+        if progress:progress.step('stage',index,len(files)+1)
     durable(temporary / 'release.json', envelope)
     # A new interpreter checks imports without constructing engines or cameras.
     subprocess.run([str(root/'venv/bin/python'), '-B', '-c',
@@ -311,6 +440,7 @@ def stage(root, envelope, key=PUBLIC_KEY):
     fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
     try: os.fsync(fd)
     finally: os.close(fd)
+    if progress:progress.step('stage',1,1,force=True)
     return body
 
 
@@ -351,15 +481,17 @@ def observer_process(pid, main_pid):
         return False
 
 
-def restart_check(root, active, check=None):
+def restart_check(root, active, check=None, progress=None):
     check = check or MaintenanceGate()
     check(); started = time.time()
     if not active: return
+    if progress:progress.step('health',force=True)
     command('systemctl', 'restart', UNIT)
     healthy_since = None
     health_pid = None
     until = time.monotonic() + 60
     while time.monotonic() < until:
+        if progress:progress.step('health')
         check()
         if command('systemctl', 'is-active', UNIT) != 'active': raise RuntimeError('인식 서비스가 시작되지 않았습니다.')
         statuses = sorted((root/'sessions').glob('*/status.json'), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -387,6 +519,7 @@ def restart_check(root, active, check=None):
                 if healthy:
                     if healthy_since is None or pid != health_pid:
                         healthy_since = time.monotonic(); health_pid = pid
+                    if progress:progress.step('health',time.monotonic()-healthy_since,2)
                     if time.monotonic() - healthy_since >= 2:
                         return
                 else:
@@ -443,7 +576,8 @@ def status(root):
     value = state(root); active = selected(root)
     result = {'installed': active, 'available': False, 'version': None, 'notes': '',
               'manager_version': MANAGER_VERSION, 'activation_policy': 'offroad_or_verified_stationary_disengaged',
-              'rollback_available': bool(value.get('previous')), 'updating': updater_running(root)}
+              'rollback_available': bool(value.get('previous')), 'updating': updater_running(root),
+              'progress_supported': True, 'progress': progress_status(root)}
     try:
         body = channel(read_json(home(root)/'channel.json', 65536)); item = body['release']
         if item['sequence'] >= value['highest_sequence']:
@@ -458,11 +592,11 @@ def require_setup_boot(root):
     receipt = plain(root/'mobile-setup.json')
     if receipt.exists():
         record = read_json(receipt, 65536)
-        if record.get('state') == 'complete' and record.get('boot_id') == boot_id():
+        if record.get('state') == 'complete' and record.get('reboot_required_at_install',True) and record.get('boot_id') == boot_id():
             raise UpdateBlocked('setup_reboot_required', '최초 설정을 마치려면 먼저 이 화면에서 젯슨을 재부팅하세요.')
 
 
-def apply(root, version=None, archive=None, rollback=False):
+def apply(root, version=None, archive=None, rollback=False, progress=None):
     if os.geteuid() != 0: raise PermissionError('관리자 업데이트 서비스가 필요합니다.')
     if os.uname().machine != PLATFORM['architecture'] or '# R36 (release), REVISION: 4.7' not in Path('/etc/nv_tegra_release').read_text():
         raise ValueError('Unsupported Jetson runtime')
@@ -472,26 +606,35 @@ def apply(root, version=None, archive=None, rollback=False):
         gate(); recover(root); original = protected_state(root)
         if any('ro' not in v.split(',') for v in original['mounts'].values()): raise ValueError('Protected filesystems must remain read-only')
         if rollback:
+            if progress:progress.step('verify',force=True)
             target = state(root).get('previous')
             if not target: raise ValueError('복구할 이전 버전이 없습니다.')
             _, body = verified_folder(root, target); sequence = body.get('sequence', 0)
         else:
             if archive is None:
+                if progress:progress.step('metadata',force=True)
                 item = check_update(root)['release']
                 if version != item['version']: raise ValueError('새 버전 정보가 바뀌었습니다. 다시 확인하세요.')
-                raw = fetch(item['url'], item['bytes'])
+                if progress:progress.step('download',0,item['bytes'],force=True)
+                callback=(lambda done,total:progress.step('download',done,total)) if progress else None
+                raw = fetch(item['url'], item['bytes'],progress=callback) if progress else fetch(item['url'],item['bytes'])
                 if len(raw) != item['bytes'] or digest(raw) != item['sha256']: raise ValueError('Download integrity mismatch')
                 envelope = decode_release(raw)
             else: envelope = read_json(archive)
+            if progress:progress.step('verify',force=True)
             body, _ = validate_release(envelope)
             if body['sequence'] < state(root)['highest_sequence']: raise ValueError('Use explicit rollback for an older release')
             if archive is None and (body['sequence'] != item['sequence'] or body['version'] != item['version']): raise ValueError('Channel/release mismatch')
-            body = stage(root, envelope); target = body['version']; sequence = body['sequence']
+            if progress:progress.step('stage',force=True)
+            body = stage(root, envelope,progress=progress) if progress else stage(root,envelope)
+            target = body['version']; sequence = body['sequence']
         if plain(root/'resident-inference.json').is_file() and body.get('resident_protocol') != 'sidevision-resident-v1':
             raise UpdateBlocked('incompatible_previous_version', '이전 버전은 새 모델 서비스를 지원하지 않아 복구할 수 없습니다. 현재 버전을 유지합니다.')
         active = subprocess.run(['systemctl', 'is-active', '--quiet', UNIT]).returncode == 0
         gate()
-        result = activate(root, target, sequence, lambda: restart_check(root, active, gate), check=gate)
+        if progress:progress.step('activate',force=True)
+        result = activate(root, target, sequence, lambda: restart_check(root, active, gate,progress=progress), check=gate)
+        if progress:progress.step('finalize',force=True)
         if protected_state(root) != original: raise RuntimeError('Protected service/settings changed independently; inspect evidence')
         return result
 
@@ -671,12 +814,19 @@ def main():
     if args.action == 'run-inference': run_inference(root); return
     if args.action == 'ensure-worker': ensure_worker(root); return
     if args.action == 'serve': asyncio.run(serve(root)); return
+    progress=None
     try:
         if args.action == 'status': result = status(root)
         elif args.action == 'check': result = check_update(root)
         elif args.action == 'install': result = install(root, Path(__file__), args.archive)
-        else: result = apply(root, args.version, args.archive, args.action == 'rollback')
+        else:
+            progress=Progress(root,args.action)
+            result = apply(root, args.version, args.archive, args.action == 'rollback',progress=progress)
+            progress.finish()
     except Exception as error:
+        if progress:
+            try:progress.finish(error)
+            except (OSError,ValueError,RuntimeError):pass
         if args.action in ('check', 'update', 'rollback'):
             action_error(root, args.action, error)
         raise

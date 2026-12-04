@@ -33,7 +33,12 @@ def same_origin(request):
 
 def add_routes(app, root):
     async def status(request):
-        try: return web.json_response(await worker(root, {'action': 'status'}))
+        try:
+            result=await worker(root, {'action': 'status'})
+            from .mobile_manager import progress_status
+            if 'progress' not in result:result['progress']=progress_status(Path(root))
+            result.setdefault('progress_supported',False)
+            return web.json_response(result)
         except (OSError, asyncio.TimeoutError, ValueError):
             return web.json_response({'installed': None, 'available': False, 'unavailable': True})
     async def action(request):

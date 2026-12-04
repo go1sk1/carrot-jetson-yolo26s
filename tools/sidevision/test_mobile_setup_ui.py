@@ -48,6 +48,19 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
         state=await (await self.client.get('/api/setup')).json()
         self.assertEqual(state['operation']['state'],'complete')
 
+    async def test_reboot_button_uses_fixed_action_without_requiring_setup_receipt(self):
+        response=await self.post({'action':'reboot'});self.assertEqual(response.status,200)
+        await asyncio.sleep(0)
+        self.executed.assert_awaited_once_with(ui.ROOT,'reboot')
+
+    async def test_root_worker_progress_is_not_replaced_by_unprivileged_probe(self):
+        from tools.sidevision import app_update_ui,mobile_manager
+        progress={'state':'running','percent':42}
+        with patch.object(app_update_ui,'worker',new=AsyncMock(return_value={'progress_supported':True,'progress':progress})),\
+             patch.object(mobile_manager,'progress_status',side_effect=AssertionError('Do not replace root status')):
+            response=await self.client.get('/api/update');self.assertEqual(response.status,200)
+            self.assertEqual((await response.json())['progress'],progress)
+
     async def test_existing_transaction_prevents_setup(self):
         ui.worker.return_value={'updating':True}
         response=await self.post({'action':'install'});self.assertEqual(response.status,409)

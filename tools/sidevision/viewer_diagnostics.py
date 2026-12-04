@@ -59,7 +59,7 @@ def snapshot(observer, clock=time.monotonic):
         elif raw.get('enabled') is False: code = 'primary_cooldown'
         else: code = 'gpu_window_wait'
     return {
-        'schema': SCHEMA, 'read_only': True, 'viewer_revision': '2026.12.04.5',
+        'schema': SCHEMA, 'read_only': True, 'viewer_revision': '2026.12.04.6',
         'state': state, 'wait_code': code,
         'message': MESSAGES.get(code, str(observer.reason)[:300]),
         'observer_pid': os.getpid(), 'uptime_s': round(max(0, now - observer.started), 1),

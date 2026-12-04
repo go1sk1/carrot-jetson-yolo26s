@@ -19,6 +19,7 @@ ROOT=Path('/run/carrot-data/sidevision-learning')
 PUBLIC_KEY='e79c8d3948950b5c911757b385d56c0aa41ebd9b2bc23e33ffd679916bdd3db0'
 OLD_MANAGER='fa9ee5a41877f1c562c0e71fdaf91b481c32d6ee625d9a6b20fade0d1eab371c'
 PARKED_MANAGER='a2e5fd301ae1620251159ae0f3bcee6678169399ba0352c3556894ee05cb196c'
+PHONE1_MANAGER='766305259591d8d62735fb66f5241beb7bf045aef2a7ecf45d84966c0c0096db'
 OLD_HELPERS={'boot.py':'6e19936a1b16c86ea24687286482fad17ce82e1d6dcdb3431a19dc8a98896507',
              'cooperative.py':'2c7de1e09c41c5c3662fd1923bc5112ab25fa50a6363755dde8d9d44a5a320b2'}
 INFERENCE='sidevision-review-inference.service'
@@ -72,17 +73,30 @@ def verified_source(root=ROOT):
 
 def public_status(root=ROOT):
     result={'supported':True,'complete':False,'reboot_required':False}
+    current_boot=None
+    try:current_boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    except OSError:pass
+    result['boot_id']=current_boot
     try:
         receipt=read_json(root/'mobile-setup.json')
         if receipt.get('state')=='complete':
             result.update(complete=True,version=receipt.get('version'),
-                reboot_required=receipt.get('boot_id')==Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+                reboot_required=bool(current_boot and receipt.get('reboot_required_at_install',True) and receipt.get('boot_id')==current_boot))
     except FileNotFoundError:pass
     except (OSError,ValueError,TypeError):result['error']='설치 상태를 읽을 수 없습니다.'
     try:
         failure=read_json(root/'mobile-setup-error.json')
         if not result['complete'] or failure.get('time',0)>receipt.get('time',0):
             result.update(error_code=failure.get('error_code'),error=failure.get('error'),detail=failure.get('detail'))
+    except (OSError,ValueError,TypeError):pass
+    try:
+        result['manager_update_required']=bool(result['complete'] and
+            digest(plain(root/'app-updater/app_updater.py').read_bytes())!=digest(Path(__file__).with_name('mobile_manager.py').read_bytes()))
+    except OSError:result['manager_update_required']=bool(result['complete'])
+    try:
+        reboot=read_json(root/'mobile-reboot.json')
+        result['reboot']={'state':'complete' if current_boot and reboot.get('boot_id')!=current_boot else reboot.get('state'),
+                         'error':reboot.get('error'),'requested_at':reboot.get('time')}
     except (OSError,ValueError,TypeError):pass
     return result
 
@@ -128,7 +142,7 @@ def plan(root,source,files,manager):
             raise ValueError('Required installed helper is missing')
         old=path.read_bytes()
         if old==new:continue
-        if name=='app-updater/app_updater.py' and digest(old) in (OLD_MANAGER,PARKED_MANAGER):continue
+        if name=='app-updater/app_updater.py' and digest(old) in (OLD_MANAGER,PARKED_MANAGER,PHONE1_MANAGER):continue
         if name.startswith('tools/sidevision/') and digest(old.replace(b'\r\n',b'\n'))==OLD_HELPERS.get(path.name):continue
         raise ValueError('An installed helper changed independently: '+name)
     return mapping
@@ -144,8 +158,10 @@ def restore_files(root,before,written,manager):
         else:manager.durable(path,previous)
 
 
-def install(root,source,body,files,manager):
+def install(root,source,body,files,manager,progress=None):
+    if progress:progress.step('verify',force=True)
     mapping=plan(root,source,files,manager)
+    if progress:progress.step('admission',force=True)
     gate=manager.MaintenanceGate();gate()
     with manager.update_lock(root):
         if manager.state(root).get('transaction'):raise RuntimeError('Application update is still running')
@@ -158,6 +174,12 @@ def install(root,source,body,files,manager):
         if any('ro' not in value.split(',') for value in protected['mounts'].values()):raise ValueError('Protected filesystems must stay read-only')
         observer=manager.command('systemctl','show',manager.UNIT,'-p','MainPID','-p','NRestarts','-p','ActiveState')
         before={name:(plain(root/name).read_bytes() if plain(root/name).exists() else None) for name in mapping}
+        reboot_required=any(before[n]!=v for n,v in mapping.items() if n!='app-updater/app_updater.py')
+        try:
+            prior=read_json(root/'mobile-setup.json')
+            reboot_required=reboot_required or (prior.get('reboot_required_at_install',True) and prior.get('boot_id')==manager.boot_id())
+        except FileNotFoundError:pass
+        if progress:progress.step('backup',force=True)
         backup=plain(root/'installation'/('mobile-setup-'+body['version']))
         backup.mkdir(parents=True,exist_ok=True)
         snapshot={'version':body['version'],'files':{n:base64.b64encode(v).decode() if v is not None else None for n,v in before.items()}}
@@ -168,14 +190,17 @@ def install(root,source,body,files,manager):
         gate();written={};stopped=False
         try:
             manager.command('systemctl','stop',manager.WORKER);stopped=True
+            if progress:progress.step('install',force=True)
             # Only DATA helper files and our own new service. The primary and
             # observer remain running. Boot registration itself is unchanged.
-            for name,new in mapping.items():
+            for index,(name,new) in enumerate(mapping.items(),1):
                 gate()
                 path=plain(root/name)
                 current=path.read_bytes() if path.exists() else None
                 if current!=before[name]:raise RuntimeError('File changed during setup')
                 if current!=new:manager.durable(path,new);written[name]=new
+                if progress:progress.step('install',index,len(mapping))
+            if progress:progress.step('service',force=True)
             manager.command('systemctl','start',manager.WORKER)
             until=time.monotonic()+10
             while True:
@@ -187,8 +212,9 @@ def install(root,source,body,files,manager):
             if manager.protected_state(root)!=protected or manager.command('systemctl','show',manager.UNIT,'-p','MainPID','-p','NRestarts','-p','ActiveState')!=observer:
                 raise RuntimeError('Protected service/settings changed independently')
             gate()
+            if progress:progress.step('finalize',force=True)
             receipt={'state':'complete','version':body['version'],'manager_version':manager.MANAGER_VERSION,
-                'boot_id':manager.boot_id(),'reboot_required_at_install':True,'primary_restarted':False,
+                'boot_id':manager.boot_id(),'reboot_required_at_install':bool(reboot_required),'primary_restarted':False,
                 'observer_restarted':False,'root_or_efi_modified':False,'time':time.time(),
                 'installed_hashes':{n:digest(v) for n,v in mapping.items()}}
             manager.durable(root/'mobile-setup.json',receipt)
@@ -201,11 +227,15 @@ def install(root,source,body,files,manager):
 
 
 def reboot(root,manager):
-    if read_json(root/'mobile-setup.json').get('state')!='complete':raise ValueError('Finish setup first')
     with manager.update_lock(root):
         if manager.state(root).get('transaction'):raise ValueError('Update still running')
         manager.MaintenanceGate()()
-        manager.command('systemctl','reboot')
+        record={'state':'requested','boot_id':manager.boot_id(),'time':time.time()}
+        manager.durable(root/'mobile-reboot.json',record)
+        try:manager.command('systemctl','reboot')
+        except Exception as error:
+            manager.durable(root/'mobile-reboot.json',{**record,'state':'failed','error':'젯슨 재부팅 요청에 실패했습니다.'})
+            raise
     return {'reboot_requested':True}
 
 
@@ -215,7 +245,7 @@ def main():
     if os.geteuid()!=0:raise PermissionError('This fixed action needs the installed owner sudo authorization')
     def interrupted(*_):raise KeyboardInterrupt('Setup service was interrupted')
     signal.signal(signal.SIGTERM,interrupted)
-    manager=None
+    manager=None;progress=None
     try:
         source,body,files,manager=verified_source()
         # Bound fixed systemctl/findmnt calls. No shell, user commands or paths.
@@ -223,12 +253,20 @@ def main():
             stderr=subprocess.STDOUT,timeout=15).strip()
         if args.action=='check':
             plan(ROOT,source,files,manager);result={'checked':True}
-        elif args.action=='install':result=install(ROOT,source,body,files,manager)
+        elif args.action=='install':
+            progress=manager.Progress(ROOT,'setup')
+            result=install(ROOT,source,body,files,manager,progress=progress)
+            progress.finish()
         else:result=reboot(ROOT,manager)
         print(json.dumps(result,ensure_ascii=False))
     except Exception as error:
+        if progress:
+            try:progress.finish(error)
+            except (OSError,ValueError,RuntimeError):pass
         if manager is not None and isinstance(error,manager.UpdateBlocked):code,message=error.code,str(error)
+        elif args.action=='reboot':code,message='reboot_failed','젯슨 재부팅 요청을 완료하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.'
         else:code,message='setup_failed','설정을 완료하지 못했습니다. 기존 파일을 보존했습니다. 진단 기록을 확인해 주세요.'
+        if code=='comma_update_required':message='콤마의 sidevision-review도 최신으로 업데이트한 뒤 다시 누르세요. 지금은 실제 Offroad 대기 화면에서도 설정할 수 있습니다.'
         record={'state':'failed','error_code':code,'error':message,'detail':type(error).__name__+': '+str(error)[:400],'time':time.time()}
         if manager is not None:manager.durable(ROOT/'mobile-setup-error.json',record)
         print(json.dumps(record,ensure_ascii=False),flush=True)
