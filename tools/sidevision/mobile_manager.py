@@ -35,7 +35,7 @@ CHANNEL_URL = BASE_URL + 'updates/channel.json'
 MAX_BYTES = 8 << 20
 VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 PLATFORM = {'architecture': 'aarch64', 'l4t': '36.4.7', 'python': '3.10'}
-MANAGER_VERSION = '2026.12.04.mobile3'
+MANAGER_VERSION = '2026.12.04.mobile4'
 MAINTENANCE_URL = 'http://192.168.60.1:7000/api/sidevision/maintenance'
 
 
@@ -74,10 +74,12 @@ def maintenance_facts(body, nonce):
     if not isinstance(body, dict) or body.get('schema') != 'sidevision-maintenance-v1' or body.get('nonce') != nonce:
         raise UpdateBlocked('invalid_vehicle_state', '차량 상태 응답을 확인할 수 없습니다.')
     device = body.get('device', {})
+    if not isinstance(device, dict):
+        device = {}
     if device.get('is_offroad') is True and device.get('is_onroad') is False:
         return 'offroad'
-    if device.get('is_offroad') is not False or device.get('is_onroad') is not True:
-        raise UpdateBlocked('unknown_vehicle_mode', '차량 작동 상태를 확인할 수 없습니다.')
+    # Onroad means the vehicle runtime is active, not that it is moving.
+    # Fresh original vehicle facts decide parked admission independently.
     services = body.get('services', {})
     if not isinstance(services, dict):
         raise UpdateBlocked('invalid_vehicle_state', '차량 상태 응답을 확인할 수 없습니다.')
@@ -94,15 +96,30 @@ def maintenance_facts(body, nonce):
     if failures:
         raise UpdateBlocked('stale_vehicle_state', '차량 상태 확인 실패 — ' + '; '.join(failures))
     car = services['carState'].get('values', {})
+    if not isinstance(car, dict):
+        raise UpdateBlocked('invalid_vehicle_state', '차량 속도·기어 응답을 확인할 수 없습니다.')
     speed = car.get('vEgo')
-    if (car.get('standstill') is not True or car.get('gasPressed') is not False or
-            type(speed) not in (int, float) or not math.isfinite(speed) or abs(speed) >= .01):
-        raise UpdateBlocked('vehicle_moving', '차량을 완전히 정지하고 가속페달에서 발을 떼어 주세요.')
+    speed_known = type(speed) in (int, float) and math.isfinite(speed)
+    if speed is not None and not speed_known:
+        raise UpdateBlocked('invalid_vehicle_speed', '차량 속도 값이 유효하지 않습니다.')
+    # Preserve the existing near-zero tolerance. A Park signal never overrides
+    # positive or reverse motion reported by the same current carState event.
+    if speed_known and abs(speed) >= .01:
+        raise UpdateBlocked('vehicle_moving', '차량이 움직이고 있습니다. 완전히 정지해 주세요.')
+    zero_speed = speed_known and abs(speed) < .01
+    park = car.get('gearShifter') == 'park'
+    if not zero_speed and not park:
+        raise UpdateBlocked('stationary_unconfirmed', '속도 0 또는 P단 정차가 확인되지 않습니다.')
+    if park and not speed_known and car.get('standstill') is not True:
+        raise UpdateBlocked('stationary_unconfirmed', 'P단이지만 정지 상태를 함께 확인할 수 없습니다.')
+    if car.get('gasPressed') is not False:
+        raise UpdateBlocked('accelerator_pressed', '가속페달에서 발을 떼어 주세요.')
     for name, fields in [('selfdriveState', ('enabled', 'active')),
                          ('carControl', ('enabled', 'latActive', 'longActive'))]:
-        if any(services[name].get('values', {}).get(key) is not False for key in fields):
+        values = services[name].get('values', {})
+        if not isinstance(values, dict) or any(values.get(key) is not False for key in fields):
             raise UpdateBlocked('assistance_engaged', '주행보조를 해제한 뒤 업데이트를 눌러 주세요.')
-    return 'parked_onroad'
+    return 'parked_gear' if park else 'stationary_speed'
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -607,7 +624,7 @@ def check_update(root):
 def status(root):
     value = state(root); active = selected(root)
     result = {'installed': active, 'available': False, 'version': None, 'notes': '',
-              'manager_version': MANAGER_VERSION, 'activation_policy': 'offroad_or_verified_stationary_disengaged',
+              'manager_version': MANAGER_VERSION, 'activation_policy': 'offroad_or_verified_zero_speed_or_park_disengaged',
               'rollback_available': bool(value.get('previous')), 'updating': updater_running(root),
               'progress_supported': True, 'progress': progress_status(root)}
     try:
