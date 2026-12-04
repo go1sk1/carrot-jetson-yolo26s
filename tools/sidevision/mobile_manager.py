@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import hashlib
 import gzip
 import io
+import ipaddress
 import json
 import math
 import os
@@ -35,7 +36,7 @@ CHANNEL_URL = BASE_URL + 'updates/channel.json'
 MAX_BYTES = 8 << 20
 VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 PLATFORM = {'architecture': 'aarch64', 'l4t': '36.4.7', 'python': '3.10'}
-MANAGER_VERSION = '2026.12.04.mobile6'
+MANAGER_VERSION = '2026.12.04.mobile7'
 MAINTENANCE_URL = 'http://192.168.60.1:7000/api/sidevision/maintenance'
 
 
@@ -127,6 +128,84 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def standalone_decision(addresses, carriers, schedule, observer, observer_active, observer_age, now):
+    """An absent USB transport is separate from verified vehicle Offroad data."""
+    if not isinstance(addresses, list) or not addresses:
+        raise UpdateBlocked('standalone_network_unknown', '젯슨의 USB 연결 상태를 확인할 수 없습니다.')
+    comma_network = ipaddress.ip_network('192.168.60.0/24')
+    for interface in addresses:
+        if not isinstance(interface, dict) or not isinstance(interface.get('addr_info'), list):
+            raise UpdateBlocked('standalone_network_unknown', '네트워크 상태 형식을 확인할 수 없습니다.')
+        for address in interface['addr_info']:
+            try:
+                local = ipaddress.ip_address(address.get('local', ''))
+            except (ValueError, AttributeError):
+                raise UpdateBlocked('standalone_network_unknown', '네트워크 주소를 확인할 수 없습니다.')
+            if local in comma_network and interface.get('ifname') != 'lo':
+                if carriers.get(interface.get('ifname')) != 0:
+                    raise UpdateBlocked('comma_link_present', '콤마 USB 연결이 남아 있습니다. 차량 상태 확인 또는 USB 분리 후 다시 시도하세요.')
+    if schedule is not None:
+        updated = schedule.get('updated') if isinstance(schedule, dict) else None
+        frames = schedule.get('frames') if isinstance(schedule, dict) else None
+        if (not isinstance(schedule, dict) or schedule.get('schema') != 1 or
+                type(updated) not in (int, float) or not math.isfinite(updated) or not 0 <= updated <= now + .5 or
+                type(frames) is not int or frames < 0 or type(schedule.get('busy')) is not bool):
+            raise UpdateBlocked('standalone_gpu_unknown', '주행 GPU 상태를 확인할 수 없습니다.')
+        if schedule['busy'] or frames > 0 and now - updated < 15:
+            raise UpdateBlocked('primary_gpu_active', '주행 GPU 작업이 확인되어 업데이트를 보류합니다.')
+    if observer_active == 'active':
+        if (not isinstance(observer, dict) or observer.get('state') not in ('starting', 'connection_waiting', 'camera_waiting') or
+                type(observer_age) not in (int, float) or not math.isfinite(observer_age) or not 0 <= observer_age < 20):
+            raise UpdateBlocked('standalone_video_unknown', '영상 수신 중이거나 인식 대기 상태가 최신인지 확인되지 않습니다.')
+    elif observer_active not in ('inactive', 'failed'):
+        raise UpdateBlocked('standalone_observer_unknown', '인식 서비스 상태를 확인할 수 없습니다.')
+    return 'standalone_usb_disconnected'
+
+
+def observer_snapshot(root, main_pid, proc=Path('/proc')):
+    pending=[int(main_pid)];seen=set();outputs=[]
+    while pending and len(seen)<64:
+        pid=pending.pop()
+        if pid in seen:continue
+        seen.add(pid);base=proc/str(pid)
+        try:
+            args=[os.fsdecode(arg) for arg in (base/'cmdline').read_bytes().split(b'\0') if arg]
+            if '--output' in args:
+                path=Path(args[args.index('--output')+1])
+                if path.parent==root/'sessions':outputs.append(plain(path/'status.json'))
+            pending.extend(int(value) for value in (base/'task'/str(pid)/'children').read_text().split())
+        except (OSError,ValueError,IndexError):continue
+    if len(outputs)!=1:return None,None
+    path=outputs[0]
+    return read_json(path,65536),time.time()-path.stat().st_mtime
+
+
+def standalone_sample(root=ROOT):
+    try:
+        network = subprocess.run(['ip', '-j', '-4', 'address', 'show'], capture_output=True, text=True, timeout=2, check=True)
+        addresses = json.loads(network.stdout)
+        carriers = {}
+        for interface in addresses:
+            name = interface.get('ifname', '')
+            if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,64}', name):
+                raise ValueError('Invalid interface')
+            try:
+                carriers[name] = int((Path('/sys/class/net') / name / 'carrier').read_text().strip())
+            except (OSError, ValueError):
+                carriers[name] = None
+        schedule_path = Path('/run/carrot-jetlink/sidevision-window.json')
+        schedule = read_json(schedule_path, 4096) if schedule_path.exists() else None
+        result = subprocess.run(['systemctl','show',UNIT,'-p','ActiveState','-p','MainPID'], capture_output=True, text=True, timeout=2, check=True)
+        service = dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+        active=service.get('ActiveState');observer,age=(None,None)
+        if active=='active':observer,age=observer_snapshot(root,service.get('MainPID','0'))
+        return standalone_decision(addresses, carriers, schedule, observer, active, age, time.monotonic())
+    except UpdateBlocked:
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+        raise UpdateBlocked('standalone_probe_failed', '콤마 미연결 상태를 확인하지 못했습니다. 연결 상태와 진단 정보를 확인하세요.') from error
+
+
 def maintenance_sample():
     nonce = uuid.uuid4().hex
     request = urllib.request.Request(MAINTENANCE_URL + '?nonce=' + nonce, headers={'Cache-Control': 'no-cache'})
@@ -148,7 +227,9 @@ def maintenance_sample():
             except Exception:
                 raise UpdateBlocked('comma_update_required', '정차 중 Onroad 업데이트에는 콤마의 유지보수 상태 기능도 필요합니다.') from error
         raise UpdateBlocked('vehicle_api_error', '콤마 상태 확인 기능이 오류를 반환했습니다 (HTTP '+str(error.code)+'). 콤마 sidevision-review를 최신으로 업데이트해 주세요.') from error
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+    except (urllib.error.URLError, OSError):
+        return standalone_sample()
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
         raise UpdateBlocked('vehicle_state_unavailable', '콤마 차량 상태를 읽을 수 없습니다. USB 연결을 확인하세요.') from error
 
 
@@ -694,7 +775,7 @@ def auto_record(root, phase, message, version=None):
 
 def automatic_status(root):
     result={'enabled':automatic_enabled(root),'supported':True,
-            'phase':'waiting','message':'인터넷 연결 시 확인·다운로드, 정차·주행보조 해제 확인 후 자동 적용'}
+            'phase':'waiting','message':'인터넷 연결 시 다운로드, 콤마 미연결 또는 정차·주행보조 해제 확인 후 적용'}
     try:result.update(read_json(home(root)/'auto-status.json',65536))
     except FileNotFoundError:pass
     if not result['enabled']:result.update(phase='disabled',message='자동 업데이트 꺼짐')
@@ -774,7 +855,7 @@ def auto_tick(root):
     try:
         require_setup_boot(root)
         maintenance_sample()  # Cheap preflight, before progress/service work.
-        auto_record(root,'applying','다운로드 완료 · 정차·주행보조 해제 상태 확인 후 적용 중',item['version'])
+        auto_record(root,'applying','다운로드 완료 · 업데이트 가능 상태 확인 후 적용 중',item['version'])
         progress=Progress(root,'update')
         durable(home(root)/'operation.json',{'action':'update','automatic':True,'state':'running','time':time.time()})
         attempt_started=True
@@ -800,6 +881,7 @@ def status(root):
     value = state(root); active = selected(root)
     result = {'installed': active, 'available': False, 'version': None, 'notes': '',
               'manager_version': MANAGER_VERSION, 'activation_policy': 'offroad_or_verified_zero_speed_or_park_disengaged',
+              'standalone_updates_supported': True,
               'rollback_available': bool(value.get('previous')), 'updating': updater_running(root),
               'progress_supported': True, 'progress': progress_status(root), 'automatic': automatic_status(root)}
     try:
