@@ -39,15 +39,16 @@ h1{font-size:19px;margin:0;white-space:nowrap}#toolbar nav{display:flex;align-it
 <section id="deviceActions" class="panel" aria-label="젯슨 관리"><button id="rebootDevice" type="button" disabled>젯슨 재부팅</button><p id="deviceStatus" role="status">정차·주행보조 해제 상태에서 요청할 수 있습니다.</p></section>
 <section class="panel"><strong>인식 상세</strong><p id="detail">영상 대기 중</p><ul id="objects"></ul><div id="decision">결합 판단 비교: 영상 대기 중</div></section>
 <details id="diagnosticPanel" class="panel"><summary>인식 대기 원인 · 진단 정보</summary><pre id="diagnosticText">진단 정보를 확인합니다.</pre><button id="refreshDiagnostic" type="button">진단 새로고침</button><button id="saveDiagnostic" type="button" disabled>진단 파일 저장</button></details>
-<p class="note">동승자 또는 정차 상태에서 확인해 주세요. 프레임이 늦어지면 마지막 영상을 유지하며 오래된 인식 박스는 지웁니다. 화면 버전 2026.12.04.10.</p>
+<p class="note">동승자 또는 정차 상태에서 확인해 주세요. 프레임이 늦어지면 마지막 영상을 유지하며 오래된 인식 박스는 지웁니다. 화면 버전 2026.12.04.11.</p>
 </div></section></div>
 </main>
 <script>
 'use strict';
-const UI_VERSION='2026.12.04.10';
+const UI_VERSION='2026.12.04.11';
 const $=id=>document.getElementById(id),canvas=$('canvas'),ctx=canvas.getContext('2d'),overlay=$('overlay'),boxes=overlay.getContext('2d');
 const states={starting:'인식 준비 중',receiving:'객체인식',camera_waiting:'카메라 대기 중',vision_disabled:'Carrot Vision 꺼짐',driving_model_priority:'주행모델 처리 대기 중',connecting:'콤마 영상 연결 중',connection_waiting:'콤마 재연결 중',stream_busy:'콤마 영상 사용 중',stopped:'인식 서비스 종료',failed:'인식 서비스 확인 필요',storage_limit:'기록 저장 공간 확인 필요'};
 let generation=0,deadline=0,hasImage=false,lastFrameKey=null,lastImageAt=null,heldReason='',networkConnected=true,fullWindow=false,reloading=false;
+let renderedAt=[],lastResultMs=null,lastTransferMs=null;
 try{sessionStorage.removeItem('jetson-view-code')}catch{}
 if(location.hash)history.replaceState(null,'',location.pathname);
 function clearDetections(){
@@ -65,7 +66,9 @@ function renderContinuity(){
  $('holdNotice').hidden=!delayed;
  $('holdNotice').textContent=!networkConnected?'재연결 중 · 마지막 영상':heldReason?'영상 대기 · 마지막 영상':'영상 갱신 대기 · 마지막 영상';
  $('state').textContent=delayed?'영상 대기':'객체인식';$('state').dataset.mode=delayed?'waiting':'receiving';
- $('timing').textContent=delayed?'마지막 영상 '+Math.floor(age/1000)+'초 전':'영상 표시 중';
+ const recent=renderedAt.filter(t=>now-t<2000),fps=recent.length>1?(recent.length-1)*1000/Math.max(1,recent[recent.length-1]-recent[0]):0;
+ $('timing').textContent=delayed?'마지막 영상 '+Math.floor(age/1000)+'초 전':
+  '표시 '+fps.toFixed(1)+'fps · 수신 후 약 '+Math.round(age)+'ms';
 }
 function blank(title,description){
  heldReason=description||title;clearDetections();
@@ -75,6 +78,7 @@ function blank(title,description){
 }
 function start(){const mine=++generation;blank('젯슨 연결 중','인식 영상의 응답을 기다리고 있습니다.');poll(mine)}
 async function draw(data,mine,arrived){
+ if(data.unchanged&&data.fresh){heldReason='';renderContinuity();return}
  const f=data.frame;
  if(!data.fresh||!f){blank(states[data.state]||'인식 영상 대기 중',data.reason||'새 프레임을 기다립니다.');return}
  const age=Number.isFinite(data.age_ms)&&data.age_ms>=0?data.age_ms:Infinity;
@@ -85,6 +89,9 @@ async function draw(data,mine,arrived){
   const width=Math.min(f.width,960),height=Math.round(f.height*width/f.width);
   canvas.width=width;canvas.height=height;overlay.width=width;overlay.height=height;
   ctx.drawImage(image,0,0,width,height);lastFrameKey=key;hasImage=true;
+  renderedAt=renderedAt.filter(t=>performance.now()-t<2000);renderedAt.push(performance.now());
+  lastResultMs=Number.isFinite(f.receive_to_result_ms)?f.receive_to_result_ms:null;
+  lastTransferMs=Number.isFinite(data.transfer_ms)?data.transfer_ms:null;
   // Do not rejuvenate a repeated response. Its timestamp remains the source age.
   lastImageAt=arrived-age;canvas.hidden=false;$('empty').hidden=true;
  }
@@ -98,7 +105,10 @@ async function draw(data,mine,arrived){
   boxes.fillStyle='#102c24';boxes.fillRect(x,textY-25,tw+8,30);boxes.fillStyle='#afffd0';boxes.fillText(label,x+4,textY);
  }
  boxes.restore();overlay.hidden=!f.detections.length;deadline=until;
- $('detail').textContent=f.detections.length?f.detections.length+'개 객체 · 인식 처리 '+Math.round(f.processing_ms)+' ms':'현재 프레임의 검출 객체 없음';
+ $('detail').textContent=(f.detections.length?f.detections.length+'개 객체':'현재 프레임의 검출 객체 없음')+
+  ' · 인식 처리 '+Math.round(f.processing_ms)+'ms · 수신→결과 '+(lastResultMs===null?'미측정':Math.round(lastResultMs)+'ms')+
+  ' · 화면 통신 약 '+(lastTransferMs===null?'미측정':Math.round(lastTransferMs)+'ms')+
+  ' (카메라 촬영→젯슨 수신 구간은 별도)';
  $('objects').replaceChildren(...f.detections.slice(0,20).map(d=>{const li=document.createElement('li');li.textContent=d.label+' '+Math.round(d.confidence*100)+'%';return li}));
  const s=f.shadow_decision;
  if(s?.available){const b=s.native_plan_baseline,c=s.native_plan_candidate;
@@ -110,14 +120,16 @@ async function poll(mine){
  while(mine===generation){
   const started=performance.now(),controller=new AbortController(),timer=setTimeout(()=>controller.abort(),2500);
   try{
-   const response=await fetch('/api/frame',{cache:'no-store',signal:controller.signal});if(mine!==generation)return;
+   const response=await fetch('/api/frame'+(lastFrameKey?'?after='+encodeURIComponent(lastFrameKey):''),{cache:'no-store',signal:controller.signal});if(mine!==generation)return;
    if(!response.ok)throw Error('HTTP '+response.status);
    const data=await response.json(),arrived=performance.now();if(mine!==generation)return;
    networkConnected=true;$('simulation').textContent=data.simulation?'시험 영상':'';
-   data.age_ms=(data.age_ms??0)+(arrived-started);await draw(data,mine,arrived);
+   const wait=Number.isFinite(data.server_wait_ms)?Math.max(0,data.server_wait_ms):0;
+   data.transfer_ms=Math.max(0,arrived-started-wait);
+   data.age_ms=(data.age_ms??0)+data.transfer_ms;await draw(data,mine,arrived);
   }catch(error){if(mine===generation){networkConnected=false;blank('젯슨 재연결 중','연결이 돌아오면 자동으로 다시 표시합니다.')}}
   finally{clearTimeout(timer)}
-  await new Promise(resolve=>setTimeout(resolve,Math.max(100,350-(performance.now()-started))));
+  await new Promise(resolve=>setTimeout(resolve,Math.max(20,100-(performance.now()-started))));
  }
 }
 setInterval(renderContinuity,100);

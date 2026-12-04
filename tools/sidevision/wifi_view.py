@@ -15,13 +15,14 @@ class Preview:
         self.clock = clock
         self.frame = None
         self.published_at = None
+        self.changed = asyncio.Event()
 
     def publish(self, record, jpeg):
         now = self.clock()
-        if self.published_at is not None and now - self.published_at < 1 / 3:
-            return
         if len(jpeg) > 2 * 1024 * 1024:
             self.frame = None
+            self.changed.set()
+            self.changed = asyncio.Event()
             return
         self.frame = {
             'session': record['session'], 'index': record['index'],
@@ -36,6 +37,28 @@ class Preview:
             'jpeg': base64.b64encode(jpeg).decode('ascii'),
         }
         self.published_at = now
+        # Keep exactly one completed, image/boxes-matched result. Slow clients
+        # skip intermediate results instead of building a playback backlog.
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    async def next_snapshot(self, status, after):
+        started = time.monotonic()
+        changed = self.changed
+        frame = self.frame
+        if after and frame and after == str(frame['session']) + ':' + str(frame['index']):
+            try:
+                await asyncio.wait_for(changed.wait(), .25)
+            except asyncio.TimeoutError:
+                pass
+        value = self.snapshot(status())
+        value['server_wait_ms'] = (time.monotonic() - started) * 1000
+        frame = value['frame']
+        if frame and after == str(frame['session']) + ':' + str(frame['index']):
+            # Do not repeatedly send a large JPEG or reset its age in the UI.
+            value['unchanged'] = True
+            value['frame'] = None
+        return value
 
     def snapshot(self, state):
         frame = self.frame
@@ -70,7 +93,9 @@ def application(preview, status, installation_root=None, *, comma_endpoint=None,
         return web.Response(text=html, content_type='text/html')
 
     async def snapshot(request):
-        return web.json_response(preview.snapshot(status()), dumps=lambda data: json.dumps(data, allow_nan=False))
+        after = request.query.get('after', '')[:160]
+        return web.json_response(await preview.next_snapshot(status, after),
+                                 dumps=lambda data: json.dumps(data, allow_nan=False))
 
     app = web.Application(middlewares=[headers], client_max_size=4096)
     app.router.add_get('/', page)

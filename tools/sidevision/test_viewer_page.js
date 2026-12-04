@@ -13,14 +13,14 @@ for(const [,id] of html.matchAll(/id="([^"]+)"/g)){
   querySelectorAll(){return [...elements.values()].filter(e=>['closeSettings','saveDiagnostic'].includes(e.id))},getClientRects(){return[{}]}});
 }
 let clock=100,decodeAdvance=0,decodeFailure=false,setup={supported:true,complete:false,busy:false,boot_id:'boot-a'},
- update={installed:'2026.12.04.10',available:false,check:{error:null}},requests=[],offline=false,redirects=[],documentListeners={};
+ update={installed:'2026.12.04.11',available:false,check:{error:null}},requests=[],offline=false,redirects=[],documentListeners={};
 const context={document:{getElementById:id=>{assert(elements.has(id),id);return elements.get(id)},createElement:()=>({}),addEventListener:(e,fn)=>documentListeners[e]=fn},
  performance:{now:()=>clock},AbortController,AbortSignal,URL,
  Image:class{async decode(){clock+=decodeAdvance;if(decodeFailure)throw Error('bad test image')}},
  sessionStorage:{removeItem:k=>storage.delete(k),getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
  location:{hash:'',href:'http://127.0.0.1:18878/',replace:url=>redirects.push(url)},history:{},setInterval(){},setTimeout(){},clearTimeout(){},console,confirm:()=>true,
  fetch:async(url,options={})=>{
-  if(url==='/api/frame')return new Promise(()=>{});
+  if(url.startsWith('/api/frame'))return new Promise(()=>{});
   if(offline)throw Error('network test disconnect');
   if(options.method==='POST'){requests.push({url,data:JSON.parse(options.body)});return{ok:true,json:async()=>({accepted:true})}}
   return{ok:true,json:async()=>url==='/api/setup'?setup:update};
@@ -72,8 +72,8 @@ async function show(data){context.frameData=data;context.arrival=clock;await run
  context.confirm=()=>false;await run("setupAction('reboot')");assert.equal(requests.length,0);record('reboot cancellation sends nothing');
  context.confirm=()=>true;await run("setupAction('reboot')");assert.deepEqual(requests,[{url:'/api/setup',data:{action:'reboot'}}]);assert(storage.has('jetson-reboot'));assert(e('rebootDevice').disabled);record('reboot explicit confirmation and pending state preserved');
  setup.boot_id='boot-b';await run('setupStatus()');assert.match(e('deviceStatus').textContent,/재부팅 완료/);assert(!storage.has('jetson-reboot'));record('reboot completion detected');
- run("checkPageVersion('bad',false);checkPageVersion('2026.12.04.10',false);checkPageVersion('2026.12.04.11',true)");assert.equal(redirects.length,0);record('no reload on same invalid or busy version');
- run("checkPageVersion('2026.12.04.11',false);checkPageVersion('2026.12.04.11',false)");assert.equal(redirects.length,1);assert.match(redirects[0],/ui=2026.12.04.11/);record('completed future update refreshes UI exactly once');
+ run("checkPageVersion('bad',false);checkPageVersion('2026.12.04.11',false);checkPageVersion('2026.12.04.12',true)");assert.equal(redirects.length,0);record('no reload on same invalid or busy version');
+ run("checkPageVersion('2026.12.04.12',false);checkPageVersion('2026.12.04.12',false)");assert.equal(redirects.length,1);assert.match(redirects[0],/ui=2026.12.04.12/);record('completed future update refreshes UI exactly once');
 
  update.operation={action:'update',state:'failed',time:100,error_code:'stale_vehicle_state',error:'carControl 수신 중단'};
  await run('updateStatus()');assert.match(e('updateActionStatus').textContent,/carControl 수신 중단/);assert.equal(e('updateActionStatus').dataset.state,'failed');record('old manager operation failure visibly reported even without progress');
@@ -85,5 +85,11 @@ async function show(data){context.frameData=data;context.arrival=clock;await run
  update.operation={action:'rollback',state:'failed',time:104,error:'정차 확인 실패'};await run('updateStatus()');assert.match(e('updateActionStatus').textContent,/이전 버전 복구 중단/);record('rollback failures remain visibly distinct');
  await run('updateStatus()');assert.match(e('maintenanceRule').textContent,/설정 업데이트/);record('older stable manager is not falsely labelled with new admission rule');
  update.activation_policy='offroad_or_verified_zero_speed_or_park_disengaged';await run('updateStatus()');assert.match(e('maintenanceRule').textContent,/정차 기준: 속도 0 또는 P단/);record('installed new manager advertises the active rule');
+ clock+=100;await show(frame(100));const imageAt=run('lastImageAt'),draws=e('canvas').getContext().draws;
+ clock+=100;await show({fresh:true,unchanged:true,server_wait_ms:200});
+ assert.equal(run('lastImageAt'),imageAt);assert.equal(e('canvas').getContext().draws,draws);record('unchanged heartbeat neither redraws nor rejuvenates image');
+ assert.match(e('timing').textContent,/수신 후 약/);assert.doesNotMatch(e('timing').textContent,/Infinity|NaN/);record('display age explicitly starts at Jetson receipt');
+ context.frameData=frame(101);context.frameData.frame.receive_to_result_ms=170;context.frameData.transfer_ms=12;context.arrival=clock;
+ await run('draw(frameData,generation,arrival)');assert.match(e('detail').textContent,/수신→결과 170ms/);assert.match(e('detail').textContent,/화면 통신 약 12ms/);assert.match(e('detail').textContent,/카메라 촬영→젯슨 수신 구간은 별도/);record('processing and display transfer are distinguished from camera capture latency');
  const result={passed:true,checks:checks.length,cases:checks,real_device:false};console.log(result);
 })().catch(error=>{console.error(error);process.exitCode=1});

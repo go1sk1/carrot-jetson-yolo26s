@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from aiohttp.test_utils import TestClient, TestServer
 
-from .wifi_view import Preview, application, settings_root
+from tools.sidevision.wifi_view import Preview, application, settings_root
 
 
 def frame(session='one', index=1, received=10.0):
@@ -47,7 +47,7 @@ class PreviewTests(unittest.TestCase):
         self.preview.publish(frame(), b'first')
         self.now += .1
         self.preview.publish(frame(index=2), b'second')
-        self.assertEqual(self.preview.frame['index'], 1)
+        self.assertEqual(self.preview.frame['index'], 2)
         self.now += .3
         self.preview.publish(frame(index=3), b'third')
         self.assertEqual(self.preview.frame['index'], 3)
