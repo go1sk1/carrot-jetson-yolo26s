@@ -21,6 +21,7 @@ OLD_MANAGER='fa9ee5a41877f1c562c0e71fdaf91b481c32d6ee625d9a6b20fade0d1eab371c'
 PARKED_MANAGER='a2e5fd301ae1620251159ae0f3bcee6678169399ba0352c3556894ee05cb196c'
 PHONE1_MANAGER='766305259591d8d62735fb66f5241beb7bf045aef2a7ecf45d84966c0c0096db'
 PHONE2_MANAGER='0226ce70cbfe9dc56b04b844533547b2172823f54ef0fc47ce16b40ee96eeffd'
+PHONE4_MANAGER='1fe3170998f92d86e1bf46ebb363af296ac6fed1e6753bbad5776a285438a8f1'
 PHONE3_MANAGER='e3c53da90c346678edb42912f4a40bba3f9450e44afd47ecf08e73411a16f7ba'
 OLD_HELPERS={'boot.py':'6e19936a1b16c86ea24687286482fad17ce82e1d6dcdb3431a19dc8a98896507',
              'cooperative.py':'2c7de1e09c41c5c3662fd1923bc5112ab25fa50a6363755dde8d9d44a5a320b2'}
@@ -144,7 +145,7 @@ def plan(root,source,files,manager):
             raise ValueError('Required installed helper is missing')
         old=path.read_bytes()
         if old==new:continue
-        if name=='app-updater/app_updater.py' and digest(old) in (OLD_MANAGER,PARKED_MANAGER,PHONE1_MANAGER,PHONE2_MANAGER,PHONE3_MANAGER):continue
+        if name=='app-updater/app_updater.py' and digest(old) in (OLD_MANAGER,PARKED_MANAGER,PHONE1_MANAGER,PHONE2_MANAGER,PHONE3_MANAGER,PHONE4_MANAGER):continue
         if name.startswith('tools/sidevision/') and digest(old.replace(b'\r\n',b'\n'))==OLD_HELPERS.get(path.name):continue
         raise ValueError('An installed helper changed independently: '+name)
     return mapping
@@ -160,9 +161,16 @@ def restore_files(root,before,written,manager):
         else:manager.durable(path,previous)
 
 
-def install(root,source,body,files,manager,progress=None):
+def install(root,source,body,files,manager,progress=None,manager_only=False):
     if progress:progress.step('verify',force=True)
     mapping=plan(root,source,files,manager)
+    if manager_only:
+        status=public_status(root)
+        if not manager.automatic_enabled(root) or not status['complete'] or status['reboot_required']:
+            raise ValueError('Automatic manager upgrade requires completed setup and enabled policy')
+        if any(not plain(root/n).is_file() or plain(root/n).read_bytes()!=v
+               for n,v in mapping.items() if n!='app-updater/app_updater.py'):
+            raise ValueError('Automatic upgrade cannot change boot or inference helpers')
     if progress:progress.step('admission',force=True)
     gate=manager.MaintenanceGate();gate()
     with manager.update_lock(root):
@@ -242,7 +250,7 @@ def reboot(root,manager):
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('action',choices=('install','reboot','check'))
+    parser=argparse.ArgumentParser();parser.add_argument('action',choices=('install','reboot','check','auto-manager'))
     args=parser.parse_args()
     if os.geteuid()!=0:raise PermissionError('This fixed action needs the installed owner sudo authorization')
     def interrupted(*_):raise KeyboardInterrupt('Setup service was interrupted')
@@ -255,9 +263,9 @@ def main():
             stderr=subprocess.STDOUT,timeout=15).strip()
         if args.action=='check':
             plan(ROOT,source,files,manager);result={'checked':True}
-        elif args.action=='install':
+        elif args.action in ('install','auto-manager'):
             progress=manager.Progress(ROOT,'setup')
-            result=install(ROOT,source,body,files,manager,progress=progress)
+            result=install(ROOT,source,body,files,manager,progress=progress,manager_only=args.action=='auto-manager')
             progress.finish()
         else:result=reboot(ROOT,manager)
         print(json.dumps(result,ensure_ascii=False))

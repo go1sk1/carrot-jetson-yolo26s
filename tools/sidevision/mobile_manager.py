@@ -1,4 +1,4 @@
-"""Signed observation-app updates. Manual parked activation; no OS or model writes.
+"""Signed observation-app updates. Verified parked activation; no OS or model writes.
 
 The stable copy lives in DATA/app-updater. Only the observer uses a versioned
 source tree; original application sources, models, settings and recordings stay.
@@ -35,7 +35,7 @@ CHANNEL_URL = BASE_URL + 'updates/channel.json'
 MAX_BYTES = 8 << 20
 VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 PLATFORM = {'architecture': 'aarch64', 'l4t': '36.4.7', 'python': '3.10'}
-MANAGER_VERSION = '2026.12.04.mobile4'
+MANAGER_VERSION = '2026.12.04.mobile5'
 MAINTENANCE_URL = 'http://192.168.60.1:7000/api/sidevision/maintenance'
 
 
@@ -209,8 +209,9 @@ def read_json(path, limit=MAX_BYTES):
 
 
 PHASES = {
-    'update': [('admission','정차 상태 확인',0,3,3),('metadata','새 버전 확인',3,5,1),
-        ('download','다운로드',5,60,3),('verify','서명·파일 검증',60,65,1),
+    'update': [('metadata','새 버전 확인',0,5,1),
+        ('download','다운로드',5,55,3),('verify','서명·파일 검증',55,60,1),
+        ('admission','정차 상태 확인',60,65,3),
         ('stage','설치 파일 준비',65,85,4),('activate','인식 앱 전환',85,90,3),
         ('health','화면 재연결 확인',90,99,8),('finalize','완료 기록',99,100,1)],
     'rollback': [('admission','정차 상태 확인',0,10,3),('verify','복구 파일 검증',10,65,1),
@@ -621,12 +622,138 @@ def check_update(root):
     return body
 
 
+def automatic_enabled(root):
+    # Owner-controlled preference; malformed or unreadable data never enables it.
+    try:
+        record = read_json(root/'sessions/app-auto-policy.json',4096)
+        return record.get('schema') == 1 and record.get('enabled') is True
+    except FileNotFoundError:
+        return True
+    except (OSError,ValueError,TypeError,AttributeError):
+        return False
+
+
+def auto_record(root, phase, message, version=None):
+    record = {'phase':phase,'message':message,'version':version}
+    path = home(root)/'auto-status.json'
+    try:
+        old = read_json(path,65536)
+        if all(old.get(k)==v for k,v in record.items()):return old
+    except FileNotFoundError:pass
+    record['time']=time.time();durable(path,record)
+    return record
+
+
+def automatic_status(root):
+    result={'enabled':automatic_enabled(root),'supported':True,
+            'phase':'waiting','message':'인터넷 연결 시 확인·다운로드, 정차·주행보조 해제 확인 후 자동 적용'}
+    try:result.update(read_json(home(root)/'auto-status.json',65536))
+    except FileNotFoundError:pass
+    if not result['enabled']:result.update(phase='disabled',message='자동 업데이트 꺼짐')
+    return result
+
+
+def cached_update(root, version=None):
+    try:
+        item=channel(read_json(home(root)/'channel.json',65536))['release']
+        if version is not None and version!=item['version']:return None
+        path=plain(home(root)/'pending-release.json.gz')
+        with path.open('rb') as stream:raw=stream.read(MAX_BYTES+1)
+    except FileNotFoundError:return None
+    if len(raw)!=item['bytes'] or digest(raw)!=item['sha256']:return None
+    envelope=decode_release(raw);body,_=validate_release(envelope)
+    if (body['version']!=item['version'] or body['sequence']!=item['sequence'] or
+            body['sequence']<state(root)['highest_sequence']):raise ValueError('Cached release mismatch')
+    return envelope
+
+
+def prepare_update(root, version, progress=None):
+    # Only signed bytes are downloaded. No import, pointer or service changes.
+    envelope=cached_update(root,version)
+    if envelope is None:
+        if progress:progress.step('metadata',force=True)
+        item=check_update(root)['release']
+        if version!=item['version']:raise ValueError('새 버전 정보가 바뀌었습니다. 다시 확인하세요.')
+        if progress:progress.step('download',0,item['bytes'],force=True)
+        callback=(lambda done,total:progress.step('download',done,total)) if progress else None
+        raw=fetch(item['url'],item['bytes'],progress=callback)
+        if len(raw)!=item['bytes'] or digest(raw)!=item['sha256']:raise ValueError('Download integrity mismatch')
+        envelope=decode_release(raw);body,_=validate_release(envelope)
+        if (body['sequence']!=item['sequence'] or body['version']!=item['version'] or
+                body['sequence']<state(root)['highest_sequence']):raise ValueError('Channel/release mismatch')
+        # One replaceable cache file bounds disk use; originals/releases stay.
+        durable(home(root)/'pending-release.json.gz',raw)
+    if progress:progress.step('verify',force=True)
+    return envelope
+
+
+def hold_automatic(root, sequence, version, reason):
+    durable(home(root)/'auto-hold.json',{'sequence':sequence,'version':version,'reason':reason,'time':time.time()})
+
+
+def auto_tick(root):
+    if not automatic_enabled(root):return auto_record(root,'disabled','자동 업데이트 꺼짐')
+    current=state(root)
+    if current.get('transaction'):
+        return auto_record(root,'review_required','중단된 업데이트가 있습니다. 수동 복구가 필요합니다.')
+    online_error=None
+    try:
+        try:last=read_json(home(root)/'auto-check.json',4096).get('time',0)
+        except FileNotFoundError:last=0
+        if not 0<=time.time()-last<60:
+            durable(home(root)/'auto-check.json',{'time':time.time()})
+            check_update(root)
+        item=channel(read_json(home(root)/'channel.json',65536))['release']
+    except (urllib.error.URLError,TimeoutError,OSError) as error:
+        if isinstance(error,PermissionError):raise
+        online_error=error
+        try:item=channel(read_json(home(root)/'channel.json',65536))['release']
+        except FileNotFoundError:return auto_record(root,'waiting_internet','인터넷 연결 대기 · 자동 재시도합니다.')
+    if item['version']==current['active']:
+        return auto_record(root,'waiting_internet' if online_error else 'current',
+                           '인터넷 연결 대기 · 현재 버전을 유지합니다.' if online_error else '최신 프로그램 사용 중',item['version'])
+    if item['sequence']<current['highest_sequence']:raise ValueError('Older automatic release rejected')
+    try:hold=read_json(home(root)/'auto-hold.json',4096)
+    except FileNotFoundError:hold={}
+    if item['sequence']<=hold.get('sequence',-1):
+        return auto_record(root,'review_required','실패·복구한 버전의 자동 재설치를 보류합니다. 수동 재시도 또는 다음 버전을 기다립니다.',item['version'])
+    auto_record(root,'downloading','업데이트 다운로드·서명 확인 중',item['version'])
+    try:
+        prepare_update(root,item['version'])
+    except (urllib.error.URLError,TimeoutError):
+        return auto_record(root,'waiting_internet','다운로드 대기 · 인터넷 연결 후 자동 재시도합니다.',item['version'])
+    attempt_started=False
+    try:
+        require_setup_boot(root)
+        maintenance_sample()  # Cheap preflight, before progress/service work.
+        auto_record(root,'applying','다운로드 완료 · 정차·주행보조 해제 상태 확인 후 적용 중',item['version'])
+        progress=Progress(root,'update')
+        durable(home(root)/'operation.json',{'action':'update','automatic':True,'state':'running','time':time.time()})
+        attempt_started=True
+        try:
+            result=apply(root,item['version'],progress=progress,automatic=True)
+            progress.finish()
+        except BaseException as error:
+            progress.finish(error);raise
+        durable(home(root)/'operation.json',{'action':'update','automatic':True,'state':'complete','time':time.time()})
+        return auto_record(root,'complete','자동 업데이트 완료',result['active'])
+    except UpdateBlocked as error:
+        if attempt_started:action_error(root,'update',error)
+        return auto_record(root,'waiting_vehicle','다운로드 완료 · '+str(error)+' 상태가 확인되면 자동 재시도합니다.',item['version'])
+    except PermissionError:
+        raise
+    except Exception as error:
+        action_error(root,'update',error)
+        hold_automatic(root,item['sequence'],item['version'],'application_failed')
+        return auto_record(root,'review_required','적용 오류로 이 버전의 자동 재시도를 중단했습니다. 기존 버전·진단을 확인하세요.',item['version'])
+
+
 def status(root):
     value = state(root); active = selected(root)
     result = {'installed': active, 'available': False, 'version': None, 'notes': '',
               'manager_version': MANAGER_VERSION, 'activation_policy': 'offroad_or_verified_zero_speed_or_park_disengaged',
               'rollback_available': bool(value.get('previous')), 'updating': updater_running(root),
-              'progress_supported': True, 'progress': progress_status(root)}
+              'progress_supported': True, 'progress': progress_status(root), 'automatic': automatic_status(root)}
     try:
         body = channel(read_json(home(root)/'channel.json', 65536)); item = body['release']
         if item['sequence'] >= value['highest_sequence']:
@@ -645,46 +772,48 @@ def require_setup_boot(root):
             raise UpdateBlocked('setup_reboot_required', '최초 설정을 마치려면 먼저 이 화면에서 젯슨을 재부팅하세요.')
 
 
-def apply(root, version=None, archive=None, rollback=False, progress=None):
+def apply(root, version=None, archive=None, rollback=False, progress=None, automatic=False):
     if os.geteuid() != 0: raise PermissionError('관리자 업데이트 서비스가 필요합니다.')
     if os.uname().machine != PLATFORM['architecture'] or '# R36 (release), REVISION: 4.7' not in Path('/etc/nv_tegra_release').read_text():
         raise ValueError('Unsupported Jetson runtime')
     with update_lock(root):
         require_setup_boot(root)
-        gate = MaintenanceGate()
-        gate(); recover(root); original = protected_state(root)
-        if any('ro' not in v.split(',') for v in original['mounts'].values()): raise ValueError('Protected filesystems must remain read-only')
+        if not rollback:
+            envelope=prepare_update(root,version,progress) if archive is None else read_json(archive)
+            if progress:progress.step('verify',force=True)
+            body,_=validate_release(envelope)
+            if body['sequence']<state(root)['highest_sequence']:raise ValueError('Use explicit rollback for an older release')
+        # Update progress starts with download; rollback retains admission first.
+        if progress:progress.step('admission',force=True)
+        admission=MaintenanceGate()
+        if automatic and not automatic_enabled(root):
+            raise UpdateBlocked('automatic_disabled','자동 업데이트가 꺼졌습니다.')
+        def gate():
+            return admission()
+        gate(); recover(root); original=protected_state(root)
+        if any('ro' not in v.split(',') for v in original['mounts'].values()):raise ValueError('Protected filesystems must remain read-only')
         if rollback:
             if progress:progress.step('verify',force=True)
-            target = state(root).get('previous')
-            if not target: raise ValueError('복구할 이전 버전이 없습니다.')
-            _, body = verified_folder(root, target); sequence = body.get('sequence', 0)
+            target=state(root).get('previous')
+            if not target:raise ValueError('복구할 이전 버전이 없습니다.')
+            _,body=verified_folder(root,target);sequence=body.get('sequence',0)
         else:
-            if archive is None:
-                if progress:progress.step('metadata',force=True)
-                item = check_update(root)['release']
-                if version != item['version']: raise ValueError('새 버전 정보가 바뀌었습니다. 다시 확인하세요.')
-                if progress:progress.step('download',0,item['bytes'],force=True)
-                callback=(lambda done,total:progress.step('download',done,total)) if progress else None
-                raw = fetch(item['url'], item['bytes'],progress=callback) if progress else fetch(item['url'],item['bytes'])
-                if len(raw) != item['bytes'] or digest(raw) != item['sha256']: raise ValueError('Download integrity mismatch')
-                envelope = decode_release(raw)
-            else: envelope = read_json(archive)
-            if progress:progress.step('verify',force=True)
-            body, _ = validate_release(envelope)
-            if body['sequence'] < state(root)['highest_sequence']: raise ValueError('Use explicit rollback for an older release')
-            if archive is None and (body['sequence'] != item['sequence'] or body['version'] != item['version']): raise ValueError('Channel/release mismatch')
             if progress:progress.step('stage',force=True)
-            body = stage(root, envelope,progress=progress) if progress else stage(root,envelope)
-            target = body['version']; sequence = body['sequence']
-        if plain(root/'resident-inference.json').is_file() and body.get('resident_protocol') != 'sidevision-resident-v1':
-            raise UpdateBlocked('incompatible_previous_version', '이전 버전은 새 모델 서비스를 지원하지 않아 복구할 수 없습니다. 현재 버전을 유지합니다.')
-        active = subprocess.run(['systemctl', 'is-active', '--quiet', UNIT]).returncode == 0
+            body=stage(root,envelope,progress=progress) if progress else stage(root,envelope)
+            target=body['version'];sequence=body['sequence']
+        if plain(root/'resident-inference.json').is_file() and body.get('resident_protocol')!='sidevision-resident-v1':
+            raise UpdateBlocked('incompatible_previous_version','이전 버전은 새 모델 서비스를 지원하지 않아 복구할 수 없습니다. 현재 버전을 유지합니다.')
+        active=subprocess.run(['systemctl','is-active','--quiet',UNIT]).returncode==0
         gate()
+        if automatic and not automatic_enabled(root):
+            raise UpdateBlocked('automatic_disabled','자동 업데이트가 꺼졌습니다.')
+        # A crash or failed health check must never create an automatic restart loop.
+        hold_automatic(root,max(sequence,state(root)['highest_sequence']),target,'rollback' if rollback else 'activation_started')
         if progress:progress.step('activate',force=True)
-        result = activate(root, target, sequence, lambda: restart_check(root, active, gate,progress=progress), check=gate)
+        result=activate(root,target,sequence,lambda:restart_check(root,active,gate,progress=progress),check=gate)
         if progress:progress.step('finalize',force=True)
-        if protected_state(root) != original: raise RuntimeError('Protected service/settings changed independently; inspect evidence')
+        if protected_state(root)!=original:raise RuntimeError('Protected service/settings changed independently; inspect evidence')
+        if not rollback:hold_automatic(root,-1,target,'complete')
         return result
 
 
@@ -747,12 +876,15 @@ async def serve(root):
         command = [str(root/'venv/bin/python'), '-B', str(home(root)/'app_updater.py'), action]
         if version: command += ['--version', version]
         async def job():
-            log = home(root)/('job-'+str(time.time_ns())+'.log')
+            log = home(root)/('automatic-latest.log' if action=='auto' else 'job-'+str(time.time_ns())+'.log')
             started = time.time()
-            durable(home(root)/'operation.json', {'action': action, 'state': 'running', 'time': started})
-            with log.open('xb') as stream:
+            if action!='auto':durable(home(root)/'operation.json', {'action': action, 'state': 'running', 'time': started})
+            with plain(log).open('wb' if action=='auto' else 'xb') as stream:
                 process = await asyncio.create_subprocess_exec(*command, stdout=stream, stderr=stream)
                 rc = await process.wait()
+            if action=='auto':
+                if rc:raise RuntimeError('Automatic update stopped; inspect automatic-latest.log')
+                return
             if rc:
                 result = read_json(home(root)/'operation.json', 65536)
                 if result.get('state') == 'running':
@@ -782,11 +914,16 @@ async def serve(root):
     server = await asyncio.start_unix_server(handle, path=str(socket), limit=4097)
     os.chown(socket, 0, pwd.getpwnam('jetlink').pw_gid); os.chmod(socket, 0o660)
     async def periodic():
-        await asyncio.sleep(10)
+        await asyncio.sleep(15)
         while True:
-            try: await launch('check')
-            except RuntimeError: pass
-            await asyncio.sleep(6*3600)
+            if not (task and not task.done()) and not updater_running(root):
+                await launch('auto')
+                try:await task
+                except Exception:
+                    # Permission/verification/unexpected failures stop this worker's
+                    # automatic loop. Manual diagnosis remains available.
+                    return
+            await asyncio.sleep(15)
     periodic_task = asyncio.create_task(periodic())
     try:
         async with server: await server.serve_forever()
@@ -856,7 +993,7 @@ def action_error(root, action, error):
 
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument('action', choices=['install', 'check', 'status', 'update', 'rollback', 'serve', 'ensure-worker', 'run-observer', 'run-inference'])
+    p = argparse.ArgumentParser(); p.add_argument('action', choices=['install', 'check', 'status', 'update', 'rollback', 'serve', 'ensure-worker', 'run-observer', 'run-inference', 'auto'])
     p.add_argument('--root', type=Path, default=ROOT); p.add_argument('--version'); p.add_argument('--archive', type=Path)
     args = p.parse_args(); root = plain(args.root)
     if args.action == 'run-observer': run_observer(root); return
@@ -867,6 +1004,7 @@ def main():
     try:
         if args.action == 'status': result = status(root)
         elif args.action == 'check': result = check_update(root)
+        elif args.action == 'auto': result = auto_tick(root)
         elif args.action == 'install': result = install(root, Path(__file__), args.archive)
         else:
             progress=Progress(root,args.action)
@@ -878,6 +1016,8 @@ def main():
             except (OSError,ValueError,RuntimeError):pass
         if args.action in ('check', 'update', 'rollback'):
             action_error(root, args.action, error)
+        elif args.action=='auto' and not isinstance(error,PermissionError):
+            auto_record(root,'review_required','자동 업데이트를 중단했습니다: '+type(error).__name__+'. 수동 확인이 필요합니다.')
         raise
     print(json.dumps(result, ensure_ascii=False))
 

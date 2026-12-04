@@ -6,17 +6,18 @@ const record=(name)=>checks.push(name);
 const drawing=()=>({clears:0,draws:0,strokes:0,clearRect(){this.clears++},drawImage(){this.draws++},strokeRect(){this.strokes++},save(){},restore(){},scale(){},fillRect(){},fillText(){},measureText(t){return{width:t.length*10}}});
 for(const [,id] of html.matchAll(/id="([^"]+)"/g)){
  const tag=html.match(new RegExp('<[^>]*id="'+id+'"[^>]*>'))[0];
- const classes=new Set(),paint=drawing();elements.set(id,{id,hidden:/\shidden\b/.test(tag),disabled:/\sdisabled\b/.test(tag),textContent:'',listeners:{},dataset:{},attributes:{},width:0,height:0,
+ const classes=new Set(),paint=drawing();elements.set(id,{id,hidden:/\shidden\b/.test(tag),disabled:/\sdisabled\b/.test(tag),textContent:'',checked:/\schecked\b/.test(tag),children:[],listeners:{},dataset:{},attributes:{},width:0,height:0,
   classList:{toggle(name,value){if(value)classes.add(name);else classes.delete(name)},contains:name=>classes.has(name)},
   setAttribute(k,v){this.attributes[k]=v},addEventListener(e,fn){this.listeners[e]=fn},getContext(){return paint},
   replaceChildren(...children){this.children=children},focus(){context.document.activeElement=this},
   querySelectorAll(){return [...elements.values()].filter(e=>['closeSettings','saveDiagnostic'].includes(e.id))},getClientRects(){return[{}]}});
 }
 let clock=100,decodeAdvance=0,decodeFailure=false,setup={supported:true,complete:false,busy:false,boot_id:'boot-a'},
- update={installed:'2026.12.04.11',available:false,check:{error:null}},requests=[],offline=false,redirects=[],documentListeners={};
+ update={installed:'2026.12.04.12',available:false,check:{error:null}},requests=[],offline=false,redirects=[],documentListeners={};
 const context={document:{getElementById:id=>{assert(elements.has(id),id);return elements.get(id)},createElement:()=>({}),addEventListener:(e,fn)=>documentListeners[e]=fn},
  performance:{now:()=>clock},AbortController,AbortSignal,URL,
  Image:class{async decode(){clock+=decodeAdvance;if(decodeFailure)throw Error('bad test image')}},
+ localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
  sessionStorage:{removeItem:k=>storage.delete(k),getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
  location:{hash:'',href:'http://127.0.0.1:18878/',replace:url=>redirects.push(url)},history:{},setInterval(){},setTimeout(){},clearTimeout(){},console,confirm:()=>true,
  fetch:async(url,options={})=>{
@@ -72,8 +73,8 @@ async function show(data){context.frameData=data;context.arrival=clock;await run
  context.confirm=()=>false;await run("setupAction('reboot')");assert.equal(requests.length,0);record('reboot cancellation sends nothing');
  context.confirm=()=>true;await run("setupAction('reboot')");assert.deepEqual(requests,[{url:'/api/setup',data:{action:'reboot'}}]);assert(storage.has('jetson-reboot'));assert(e('rebootDevice').disabled);record('reboot explicit confirmation and pending state preserved');
  setup.boot_id='boot-b';await run('setupStatus()');assert.match(e('deviceStatus').textContent,/재부팅 완료/);assert(!storage.has('jetson-reboot'));record('reboot completion detected');
- run("checkPageVersion('bad',false);checkPageVersion('2026.12.04.11',false);checkPageVersion('2026.12.04.12',true)");assert.equal(redirects.length,0);record('no reload on same invalid or busy version');
- run("checkPageVersion('2026.12.04.12',false);checkPageVersion('2026.12.04.12',false)");assert.equal(redirects.length,1);assert.match(redirects[0],/ui=2026.12.04.12/);record('completed future update refreshes UI exactly once');
+ run("checkPageVersion('bad',false);checkPageVersion('2026.12.04.12',false);checkPageVersion('2026.12.04.13',true)");assert.equal(redirects.length,0);record('no reload on same invalid or busy version');
+ run("checkPageVersion('2026.12.04.13',false);checkPageVersion('2026.12.04.13',false)");assert.equal(redirects.length,1);assert.match(redirects[0],/ui=2026.12.04.13/);record('completed future update refreshes UI exactly once');
 
  update.operation={action:'update',state:'failed',time:100,error_code:'stale_vehicle_state',error:'carControl 수신 중단'};
  await run('updateStatus()');assert.match(e('updateActionStatus').textContent,/carControl 수신 중단/);assert.equal(e('updateActionStatus').dataset.state,'failed');record('old manager operation failure visibly reported even without progress');
@@ -85,6 +86,15 @@ async function show(data){context.frameData=data;context.arrival=clock;await run
  update.operation={action:'rollback',state:'failed',time:104,error:'정차 확인 실패'};await run('updateStatus()');assert.match(e('updateActionStatus').textContent,/이전 버전 복구 중단/);record('rollback failures remain visibly distinct');
  await run('updateStatus()');assert.match(e('maintenanceRule').textContent,/설정 업데이트/);record('older stable manager is not falsely labelled with new admission rule');
  update.activation_policy='offroad_or_verified_zero_speed_or_park_disengaged';await run('updateStatus()');assert.match(e('maintenanceRule').textContent,/정차 기준: 속도 0 또는 P단/);record('installed new manager advertises the active rule');
+
+ await show(frame(100,10,[{box:[10,20,300,200],label:'car',confidence:.91}]));
+ assert.match(e('screenDetail').textContent,/1개 객체/);assert.match(e('screenObjects').textContent,/car 91%/);record('video details mirror the actual fresh frame');
+ clock+=800;run('renderContinuity()');assert.match(e('screenDetail').textContent,/기다립니다/);assert.equal(e('screenObjects').textContent,'');record('video detail labels expire with stale boxes');
+ e('showScreenDetails').checked=false;e('showScreenDetails').listeners.change();assert(e('screenDetails').hidden);assert.equal(storage.get('jetson-show-details'),'false');
+ e('showScreenDetails').checked=true;e('showScreenDetails').listeners.change();assert(!e('screenDetails').hidden);record('video details toggle persists without changing frame');
+ update.automatic={supported:true,enabled:true,message:'다운로드 완료 · 정차 확인 대기'};await run('updateStatus()');assert(e('automaticUpdates').checked);assert.match(e('automaticDetail').textContent,/정차/);
+ e('automaticUpdates').checked=false;await e('automaticUpdates').listeners.change();assert.deepEqual(requests.at(-1),{url:'/api/update',data:{action:'automatic',enabled:false}});record('automatic updates can be disabled by explicit settings request');
+ const canvasDraws=e('canvas').getContext().draws;run('syncScreenDetails()');assert.equal(e('canvas').getContext().draws,canvasDraws);record('text changes do not redraw retained image');
  clock+=100;await show(frame(100));const imageAt=run('lastImageAt'),draws=e('canvas').getContext().draws;
  clock+=100;await show({fresh:true,unchanged:true,server_wait_ms:200});
  assert.equal(run('lastImageAt'),imageAt);assert.equal(e('canvas').getContext().draws,draws);record('unchanged heartbeat neither redraws nor rejuvenates image');

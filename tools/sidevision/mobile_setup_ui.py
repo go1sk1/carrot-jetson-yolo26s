@@ -9,8 +9,18 @@ from .app_update_ui import same_origin, worker
 from .mobile_setup import ROOT, plain, public_status
 
 
+class SetupFailure(RuntimeError):
+    def __init__(self,message,code='setup_failed'):
+        super().__init__(message);self.code=code
+
+
+RETRYABLE={'stale_vehicle_state','vehicle_moving','accelerator_pressed','stationary_unconfirmed',
+           'assistance_engaged','vehicle_state_unavailable','slow_vehicle_state','vehicle_api_error',
+           'comma_update_required','unknown_vehicle_mode'}
+
+
 def fixed_command(root, action):
-    if Path(root) != ROOT or action not in ('install', 'reboot'):
+    if Path(root) != ROOT or action not in ('install', 'reboot', 'auto-manager'):
         raise ValueError('Unsupported setup request')
     source = plain(Path(__file__).absolute().parents[2])
     if source.parent != plain(ROOT/'app-updater/releases'):
@@ -53,31 +63,90 @@ async def execute(root, action):
     if rc:
         status = public_status(root)
         message = status.get('error')
+        code = status.get('error_code','setup_failed')
         text = output.decode('utf-8', errors='replace')
         for line in reversed(text.splitlines()):
             try:
                 result = json.loads(line)
                 if isinstance(result, dict) and result.get('state') == 'failed':
                     message = result.get('error')
+                    code = result.get('error_code','setup_failed')
                     break
             except ValueError:
                 continue
         if not message:
             if 'sudo' in text:
                 message = '기존 설치 계정의 관리자 실행이 허용되지 않았습니다. 자동 설정을 중단했습니다.'
+                code = 'permission_denied'
             else:
                 message = '설정 확인 또는 실행에 실패했습니다. 설정 진단 파일을 확인해 주세요.'
-        raise RuntimeError(message)
+        raise SetupFailure(message,code)
     return {'complete': True, 'action': action}
 
 
 def add_routes(app, root):
     task = None
     operation = None
+    automatic_task = None
+
+    def auto_note(phase,message,hold=False):
+        from .mobile_manager import durable,read_json
+        path=Path(root)/'sessions/auto-manager-status.json'
+        record={'version':Path(__file__).absolute().parents[2].name,
+                'phase':phase,'message':message,'hold':hold}
+        try:
+            old=read_json(path,65536)
+            if all(old.get(k)==v for k,v in record.items()):return
+        except FileNotFoundError:pass
+        durable(path,{**record,'time':time.time()})
+
+    async def automatic_manager():
+        nonlocal task,operation
+        from .mobile_manager import automatic_enabled,read_json,maintenance_sample,UpdateBlocked
+        await asyncio.sleep(20)
+        while True:
+            try:
+                ready=public_status(root)
+                if (automatic_enabled(Path(root)) and ready.get('complete') and not ready.get('reboot_required')
+                        and ready.get('manager_update_required') and not (task and not task.done())):
+                    try:prior=read_json(Path(root)/'sessions/auto-manager-status.json',65536)
+                    except FileNotFoundError:prior={}
+                    if prior.get('hold') and prior.get('version')==Path(__file__).absolute().parents[2].name:return
+                    current=await worker(root,{'action':'status'})
+                    if not current.get('updating') and not (task and not task.done()):
+                        await asyncio.to_thread(maintenance_sample)
+                        # No await between rechecking the shared slot and claiming it.
+                        if task and not task.done():continue
+                        auto_note('installing','자동 업데이트 관리자 설정 중')
+                        operation={'action':'auto-manager','state':'running','time':time.time()}
+                        task=asyncio.create_task(execute(root,'auto-manager'))
+                        await asyncio.shield(task)
+                        operation={'action':'auto-manager','state':'complete','time':time.time()}
+                        auto_note('complete','자동 업데이트 관리자 준비 완료')
+                elif ready.get('complete') and not ready.get('manager_update_required'):
+                    return
+            except (UpdateBlocked,SetupFailure) as error:
+                retry=error.code in RETRYABLE
+                auto_note('waiting_vehicle' if retry else 'review_required',str(error),hold=not retry)
+                operation={'action':'auto-manager','state':'failed','error':str(error),'time':time.time()}
+                if not retry:return
+            except (OSError,ValueError,RuntimeError,asyncio.TimeoutError) as error:
+                # Permission denial stops this exact action, including after a restart.
+                auto_note('review_required',str(error),hold=True)
+                return
+            await asyncio.sleep(30)
+
+    async def start_automatic(app):
+        nonlocal automatic_task
+        automatic_task=asyncio.create_task(automatic_manager())
 
     async def status(request):
         result = public_status(root)
         result.update(busy=bool(task and not task.done()), operation=operation)
+        try:
+            from .mobile_manager import read_json
+            result['automatic_manager']=read_json(Path(root)/'sessions/auto-manager-status.json',65536)
+        except (OSError,ValueError):pass
         return web.json_response(result)
 
     async def action(request):
@@ -118,10 +187,16 @@ def add_routes(app, root):
         return web.json_response({'accepted': True})
 
     async def finish(app):
-        if task and not task.done():
-            # Installation never restarts the viewer. A normal shutdown waits
-            # for its current job; a service stop invokes helper rollback.
-            await asyncio.shield(task)
+        if task:
+            try:await asyncio.shield(task)
+            except (OSError,ValueError,RuntimeError,asyncio.TimeoutError):pass
+            # Let the automatic supervisor persist its completion/denial first.
+            await asyncio.sleep(0)
+        if automatic_task and not automatic_task.done():
+            automatic_task.cancel()
+            try:await automatic_task
+            except asyncio.CancelledError:pass
     app.on_cleanup.append(finish)
+    app.on_startup.append(start_automatic)
     app.router.add_get('/api/setup', status)
     app.router.add_post('/api/setup', action)
