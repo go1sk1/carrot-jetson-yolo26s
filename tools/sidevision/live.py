@@ -322,8 +322,14 @@ class Observer:
                 reason = record['shadow_decision']['reason']
                 if time.monotonic() >= self.shadow_log_at or reason != self.shadow_log_reason:
                     from .diagnostics import emit
-                    emit('shadow_decision',route_id=self.route_id,session=session,
-                         source_frame_id=fid,**compact_result(record['shadow_decision']))
+                    fields = compact_result(record['shadow_decision'])
+                    # Successful comparisons already include source_frame_id.
+                    # Merge once so diagnostic logging cannot pass it twice.
+                    fields.update(route_id=self.route_id,session=session,source_frame_id=fid)
+                    try:
+                        emit('shadow_decision',**fields)
+                    except Exception:
+                        logging.exception('Shadow decision diagnostic publication failed')
                     self.shadow_log_at = time.monotonic()+1
                     self.shadow_log_reason = reason
                 now = time.monotonic()
