@@ -28,6 +28,11 @@ canvas{display:block;width:100%;height:100%;object-fit:contain}#empty{position:a
 <button id="applyUpdate" type="button" hidden>정차 후 업데이트</button>
 <button id="rollbackUpdate" type="button" hidden>이전 버전 복구</button>
 </section>
+<section id="setupPanel" aria-label="휴대폰 최초 설정" style="margin-bottom:16px;padding:14px;border:1px solid #3d5059;border-radius:10px" hidden>
+<strong id="setupTitle">휴대폰 최초 설정</strong><p id="setupDetail" role="status"></p>
+<button id="installSetup" type="button">최초 설정 설치</button>
+<button id="rebootSetup" type="button" hidden>젯슨 재부팅</button>
+</section>
 <section id="viewer">
 <div id="screen"><canvas id="canvas" hidden></canvas><div id="empty"><strong id="emptyTitle">젯슨 연결 중</strong><span id="emptyDetail">인식 영상의 응답을 기다리고 있습니다.</span></div></div>
 <div class="summary"><span id="state" role="status">연결 중</span><span id="timing"></span><span id="simulation"></span></div>
@@ -136,12 +141,14 @@ async function diagnosticStatus(){
    '서비스 메모리: '+mib(svc.MemoryCurrent)+' / 제한 '+mib(svc.MemoryMax),
    '메모리 부족 종료: '+(mem.oom_kill??'확인 불가'),
    '최근 인식 서비스 기록:',...(d.recent_service_events||[]).slice(-6).map(e=>e.message)].join('\n');
+  if(d.resident?.enabled)$('diagnosticText').textContent+='\n모델 서비스: PID '+(d.resident.worker_pid??'?')+' · '+(d.resident.error||d.resident.reason||'연결 확인 중');
+  if(lastSetup?.error)$('diagnosticText').textContent+='\n최초 설정: '+lastSetup.error+'\n'+(lastSetup.detail||'');
  }catch{$('diagnosticText').textContent='진단 정보 연결 실패. 새로고침해 주세요.'}
 }
 $('diagnosticPanel').addEventListener('toggle',()=>{if($('diagnosticPanel').open)diagnosticStatus()});
 $('refreshDiagnostic').addEventListener('click',diagnosticStatus);
 $('saveDiagnostic').addEventListener('click',()=>{if(!lastDiagnostic)return;const url=URL.createObjectURL(new Blob([JSON.stringify(lastDiagnostic,null,2)],{type:'application/json'})),a=document.createElement('a');a.href=url;a.download='jetson-diagnostics-'+lastDiagnostic.observer_pid+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
-let updateVersion=null,updateBusy=false;
+let updateVersion=null,updateBusy=false,setupBusy=false,lastSetup=null;
 async function updateStatus(){
  try{
   const response=await fetch('/api/update',{cache:'no-store',signal:AbortSignal.timeout(5000)});
@@ -153,9 +160,10 @@ async function updateStatus(){
   $('updateDetail').textContent=(data.installed?'설치 버전 '+data.installed+' · ':'')+
    (data.check?.error||((result?.state==='rolled_back'||result?.state==='interrupted_recovered')?'이전 버전으로 복구했습니다. ':''))+
    (data.available?data.notes:'');
-  $('applyUpdate').hidden=!data.available;$('applyUpdate').disabled=updateBusy;
-  $('rollbackUpdate').hidden=!data.rollback_available;$('rollbackUpdate').disabled=updateBusy;
-  $('checkUpdate').disabled=updateBusy;
+  const blocked=updateBusy||setupBusy||lastSetup?.reboot_required;
+  $('applyUpdate').hidden=!data.available;$('applyUpdate').disabled=blocked;
+  $('rollbackUpdate').hidden=!data.rollback_available;$('rollbackUpdate').disabled=blocked;
+  $('checkUpdate').disabled=updateBusy||setupBusy;
  }catch{$('updateTitle').textContent='업데이트 상태 재연결 중'}
 }
 async function updateAction(action){
@@ -170,4 +178,33 @@ $('checkUpdate').addEventListener('click',()=>updateAction('check'));
 $('applyUpdate').addEventListener('click',()=>updateAction('update'));
 $('rollbackUpdate').addEventListener('click',()=>updateAction('rollback'));
 setInterval(updateStatus,3000);updateStatus();
+async function setupStatus(){
+ try{
+  const response=await fetch('/api/setup',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+  if(!response.ok)return;const d=await response.json();lastSetup=d;setupBusy=Boolean(d.busy);
+  $('setupPanel').hidden=!d.supported||d.complete&&!d.reboot_required&&!d.error;
+  $('setupTitle').textContent=setupBusy?'최초 설정 처리 중':d.reboot_required?'설치 완료 · 젯슨 재부팅 필요':'휴대폰 최초 설정';
+  $('setupDetail').textContent=setupBusy?'설정 중입니다. 젯슨 전원을 유지해 주세요.':
+   d.operation?.state==='failed'?d.operation.error:d.error||
+   (d.reboot_required?'주차하고 주행보조를 해제한 뒤 젯슨을 한 번 재부팅하세요. 약 1분 후 이 주소로 다시 연결하세요.':
+   'PC 없이 업데이트 관리와 부팅 시 모델 준비를 설정합니다. 최초 한 번 설치 후 젯슨 재부팅이 필요합니다. 주차·주행보조 해제 상태에서 진행하세요.');
+  $('installSetup').hidden=d.complete;$('installSetup').disabled=setupBusy||updateBusy;
+  $('rebootSetup').hidden=!d.reboot_required;$('rebootSetup').disabled=setupBusy||updateBusy;
+ }catch{/* Keep the last result while the Jetson reboots. */}
+}
+async function setupAction(action){
+ const message=action==='reboot'?'주차하고 주행보조를 해제했나요? 젯슨을 재부팅하면 연결이 잠시 끊깁니다.':
+  '주차하고 주행보조를 해제했나요? 최초 설정을 설치합니다. 완료될 때까지 젯슨 전원을 유지해 주세요.';
+ if(!confirm(message))return;
+ $('setupDetail').textContent='요청을 확인하고 있습니다.';
+ try{
+  const response=await fetch('/api/setup',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({action}),signal:AbortSignal.timeout(10000)});
+  const data=await response.json();if(!response.ok||data.error)throw Error(data.error||'요청 실패');
+  await setupStatus();
+ }catch(error){$('setupDetail').textContent=error.message}
+}
+$('installSetup').addEventListener('click',()=>setupAction('install'));
+$('rebootSetup').addEventListener('click',()=>setupAction('reboot'));
+setInterval(setupStatus,3000);setupStatus();
 </script></body></html>

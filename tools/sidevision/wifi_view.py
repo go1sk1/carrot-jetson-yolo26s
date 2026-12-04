@@ -103,7 +103,9 @@ def application(preview, status, installation_root=None, *, comma_endpoint=None,
         app.cleanup_ctx.append(discovery_lifecycle)
     if installation_root is not None:
         from .app_update_ui import add_routes
+        from .mobile_setup_ui import add_routes as add_setup_routes
         add_routes(app, installation_root)
+        add_setup_routes(app, installation_root)
     return app
 
 

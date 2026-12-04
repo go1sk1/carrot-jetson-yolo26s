@@ -14,7 +14,7 @@ import subprocess
 
 ROOT=Path('/run/carrot-data/sidevision-learning')
 NAME='sidevision-review-bootstrap.service'
-SERVICES=('sidevision-review-diagnostics.service','sidevision-review-observer.service','sidevision-review-usb.service',
+SERVICES=('sidevision-review-diagnostics.service','sidevision-review-inference.service','sidevision-review-observer.service','sidevision-review-usb.service',
           'sidevision-review-rlogs.service','sidevision-review-drive.service')
 
 

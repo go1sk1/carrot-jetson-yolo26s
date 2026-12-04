@@ -49,6 +49,14 @@ def observe(root):
     if cooperative:
         cmd[cmd.index('--duration')+1]='86400'
         cmd+=['--cooperative-schedule','/run/carrot-jetlink','--cooperative-id',cooperative['identity']]
+    resident=root/'resident-inference.json'
+    if resident.is_file():
+        config=json.loads(resident.read_text())
+        if config != {'schema':1,'enabled':True}:
+            raise ValueError('Invalid resident inference configuration')
+        if not cooperative:
+            raise ValueError('Resident inference requires verified cooperative models')
+        cmd+=['--resident-socket','/run/sidevision-inference/inference.sock']
     # Bound only this observer child's BLAS workers; leave the primary service alone.
     child_env=dict(os.environ)
     if shadow.is_file():

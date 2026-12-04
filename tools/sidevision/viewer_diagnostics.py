@@ -9,6 +9,8 @@ MESSAGES = {
     'cooperative_not_configured': '주행모델과 객체인식의 GPU 공동 사용 설정을 확인해야 합니다.',
     'preparation_failed': '객체인식 모델 초기 준비에 실패했습니다. 아래 진단 정보를 확인해 주세요.',
     'needs_initial_preparation': '객체인식 모델 초기 준비가 끝나지 않았습니다.',
+    'resident_unavailable': '객체인식 모델 서비스에 연결하지 못했습니다. 서비스 진단을 확인해 주세요.',
+    'resident_failed': '객체인식 모델 실행 오류가 발생했습니다. 진단 기록을 확인해 주세요.',
     'scheduler_unavailable': '주행모델의 GPU 사용 시간표를 읽을 수 없습니다.',
     'scheduler_stale': '주행모델의 GPU 상태가 갱신되지 않아 인식을 기다립니다.',
     'primary_cooldown': '주행모델 응답 지연으로 객체인식이 잠시 쉬고 있습니다.',
@@ -25,6 +27,7 @@ def snapshot(observer, clock=time.monotonic):
     now = clock()
     detector = observer.detector
     cooperative = bool(getattr(observer.args, 'cooperative_schedule', None))
+    resident = bool(getattr(observer.args, 'resident_socket', None))
     prepared = getattr(detector, 'cooperative_prepared', False) is True
     error = str(observer.preparation_error)[:250] if observer.preparation_error else None
     state = observer.state
@@ -49,18 +52,21 @@ def snapshot(observer, clock=time.monotonic):
     if state == 'driving_model_priority':
         if not cooperative: code = 'cooperative_not_configured'
         elif error: code = 'preparation_failed'
-        elif not prepared: code = 'needs_initial_preparation'
+        elif not prepared:
+            code = ('resident_failed' if getattr(detector,'worker_error',None) else 'resident_unavailable') if resident else 'needs_initial_preparation'
         elif not raw: code = 'scheduler_unavailable'
         elif age is None or not 0 <= age < 2.5: code = 'scheduler_stale'
         elif raw.get('enabled') is False: code = 'primary_cooldown'
         else: code = 'gpu_window_wait'
     return {
-        'schema': SCHEMA, 'read_only': True, 'viewer_revision': '2026.12.04.4',
+        'schema': SCHEMA, 'read_only': True, 'viewer_revision': '2026.12.04.5',
         'state': state, 'wait_code': code,
         'message': MESSAGES.get(code, str(observer.reason)[:300]),
         'observer_pid': os.getpid(), 'uptime_s': round(max(0, now - observer.started), 1),
         'cooperative_enabled': cooperative, 'cooperative_prepared': prepared,
         'preparation_error': error, 'scheduler': schedule,
+        'resident':{'enabled':resident,'worker_pid':getattr(detector,'worker_pid',None),
+                    'error':getattr(detector,'worker_error',None)},
         'prepare_attempts':getattr(observer,'prepare_attempts',None),
         'prepare_last_deferred':getattr(observer,'prepare_last_deferred',None),
         'comma':dict(getattr(observer,'runtime_diagnostics',{})),

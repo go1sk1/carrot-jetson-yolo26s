@@ -148,7 +148,11 @@ class Observer:
         self.gpu_admission = GpuAdmission()
         self.counts['gpu_deferred'] = 0
         self.executor = ThreadPoolExecutor(max_workers=1,thread_name_prefix='sidevision-detector')
-        self.detector = Detector(args)
+        if getattr(args,'resident_socket',None):
+            from .resident_inference import ResidentDetector
+            self.detector = ResidentDetector(args)
+        else:
+            self.detector = Detector(args)
         self.preparation_error = None
         self.offroad_since = None
         self.runtime_diagnostics = {}
@@ -251,6 +255,8 @@ class Observer:
                 and self.detector.scheduler.available())
 
     def gpu_reason(self):
+        if getattr(self.args,'resident_socket',None):
+            return self.detector.reason
         if getattr(getattr(self,'args',None),'cooperative_schedule',None):
             return self.preparation_error or '주행모델 GPU 우선권 또는 정차 상태 모델 준비를 기다립니다.'
         return self.gpu_admission.blocked_reason()
@@ -372,6 +378,9 @@ class Observer:
                         self.gpu_admission.update(model)
             except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
                 pass
+        resident=bool(getattr(self.args,'resident_socket',None))
+        if resident:
+            await asyncio.get_running_loop().run_in_executor(self.executor,self.detector.refresh)
         offroad=device.get('is_offroad') in (True,1) and device.get('is_onroad') in (False,0)
         self.offroad_since=(self.offroad_since or time.monotonic()) if offroad else None
         self.offroad_observations += int(offroad)
@@ -383,7 +392,7 @@ class Observer:
             link_active=diagnostic_link.get('active') if type(diagnostic_link.get('active')) is bool else None,
             offroad_observations=self.offroad_observations,
             offroad_for_s=None if self.offroad_since is None else time.monotonic()-self.offroad_since)
-        if (getattr(self.args,'cooperative_schedule',None) and offroad and model
+        if (not resident and getattr(self.args,'cooperative_schedule',None) and offroad and model
                 and time.monotonic()-self.offroad_since>=2
                 and not self.detector.cooperative_prepared and not self.preparation_error):
             link=model.get('jetlink',{})
@@ -634,6 +643,7 @@ def parser():
     p.add_argument('--rtc-debug',action='store_true',help='Record WebRTC diagnostics; may include LAN addresses')
     p.add_argument('--cooperative-schedule',type=Path,help='Opt-in primary-priority scheduler runtime directory')
     p.add_argument('--cooperative-id',help='Verified runtime and engine identity')
+    p.add_argument('--resident-socket',type=Path,help='Prepared model worker; never initializes CUDA in the viewer')
     return p
 
 

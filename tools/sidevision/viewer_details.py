@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from uuid import UUID
 
 UNIT='sidevision-review-observer.service'
 PROPERTIES=('MainPID','NRestarts','Result','ExecMainCode','ExecMainStatus',
@@ -66,11 +67,21 @@ def memory_events(path=Path('/sys/fs/cgroup/system.slice')/UNIT/'memory.events')
     except (OSError,ValueError,UnicodeError):return {}
 
 
+def normalized_boot_id(value):
+    if not isinstance(value,str):return None
+    try:return UUID(value.strip()).hex
+    except (ValueError,AttributeError):return None
+
+
 def recent_events(root,boot_id=None):
     from .diagnostics import clean,PATTERN
     if boot_id is None:
         try:boot_id=read_bounded(Path('/proc/sys/kernel/random/boot_id'),100).decode().strip()
         except (OSError,ValueError):return []
+    # proc exposes a hyphenated UUID; journald's _BOOT_ID is 32 hex digits.
+    # They identify the same boot, but must be normalized before comparison.
+    boot_id=normalized_boot_id(boot_id)
+    if boot_id is None:return []
     directory=Path(root)/'diagnostics'
     if directory.is_symlink():return []
     try:files=sorted(p for p in directory.iterdir() if PATTERN.fullmatch(p.name))[-2:]
@@ -87,7 +98,7 @@ def recent_events(root,boot_id=None):
             for line in lines:
                 try:row=json.loads(line)
                 except (ValueError,UnicodeError):continue
-                if not isinstance(row,dict) or row.get('boot_id')!=boot_id:continue
+                if not isinstance(row,dict) or normalized_boot_id(row.get('boot_id'))!=boot_id:continue
                 message=row.get('message','')
                 if not isinstance(message,str):message=json.dumps(message,ensure_ascii=False)
                 if row.get('unit')!=UNIT and not (row.get('transport')=='kernel' and re.search(r'oom|out of memory|killed process',message,re.I)):continue
