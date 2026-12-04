@@ -6,12 +6,13 @@ import unittest
 from unittest.mock import patch
 import uuid
 import os
-HERE=Path(os.environ['SIDEVISION_TEST_ROOT'])
+HERE=Path(os.environ.get('SIDEVISION_TEST_ROOT','.'))
 from tools.sidevision import mobile_manager as app
 
 def root():
     path=HERE/'tests-work'/('progress-'+uuid.uuid4().hex[:8]);(path/'app-updater').mkdir(parents=True);return path
 
+@unittest.skipUnless(os.environ.get('SIDEVISION_TEST_ROOT'),'Set SIDEVISION_TEST_ROOT to an owned disposable test workspace')
 class Tests(unittest.TestCase):
     def test_measured_progress_time_and_success_only_reaches_100(self):
         path=root();now=[10.];p=app.Progress(path,'update',lambda:now[0])
