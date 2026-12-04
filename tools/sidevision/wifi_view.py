@@ -51,7 +51,7 @@ class Preview:
         }
 
 
-def application(preview, status, installation_root=None, *, comma_endpoint=None, viewer_port=8787, diagnostics=None):
+def application(preview, status, installation_root=None, *, comma_endpoint=None, viewer_port=8787, diagnostics=None, diagnostic_details=None):
     html = Path(__file__).with_suffix('.html').read_text(encoding='utf-8')
 
     @web.middleware
@@ -75,8 +75,19 @@ def application(preview, status, installation_root=None, *, comma_endpoint=None,
     app = web.Application(middlewares=[headers], client_max_size=4096)
     app.router.add_get('/', page)
     app.router.add_get('/api/frame', snapshot)
+    details_task=None
+    details_cache={}
+    details_at=0
     async def diagnostic_status(request):
+        nonlocal details_task,details_cache,details_at
         value = diagnostics() if diagnostics else {'unavailable': True}
+        if diagnostic_details is not None:
+            if not details_at or time.monotonic()-details_at>=2:
+                if details_task is None or details_task.done():
+                    details_task=asyncio.create_task(asyncio.to_thread(diagnostic_details))
+                details_cache=await asyncio.shield(details_task)
+                details_at=time.monotonic()
+            value={**value,**details_cache,'details_age_ms':round((time.monotonic()-details_at)*1000)}
         return web.json_response(value, dumps=lambda data: json.dumps(data, ensure_ascii=False, allow_nan=False))
     app.router.add_get('/api/diagnostics', diagnostic_status)
     if comma_endpoint is not None:
@@ -123,11 +134,14 @@ def main():
             try:
                 config = configured_port(settings_root(self.args))
                 from .viewer_diagnostics import snapshot as diagnostic_snapshot
+                from .viewer_details import collect as diagnostic_collect
                 diagnostics = lambda: diagnostic_snapshot(self)
+                diagnostic_details = lambda: diagnostic_collect(self,settings_root(self.args),time.monotonic)
                 status = lambda: {'state': self.state, 'session': self.session_id,
                                   'simulation': self.args.simulation, 'reason': diagnostics()['message']}
                 runner = web.AppRunner(application(self.wifi_preview, status, settings_root(self.args),
-                                       comma_endpoint=self.args.endpoint, viewer_port=config['port'], diagnostics=diagnostics),
+                                       comma_endpoint=self.args.endpoint, viewer_port=config['port'], diagnostics=diagnostics,
+                                       diagnostic_details=diagnostic_details),
                                        access_log=None, shutdown_timeout=2)
                 await runner.setup()
                 await web.TCPSite(runner, '0.0.0.0', config['port']).start()

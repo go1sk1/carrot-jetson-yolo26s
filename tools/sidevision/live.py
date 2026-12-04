@@ -151,6 +151,10 @@ class Observer:
         self.detector = Detector(args)
         self.preparation_error = None
         self.offroad_since = None
+        self.runtime_diagnostics = {}
+        self.prepare_attempts = 0
+        self.prepare_last_deferred = None
+        self.offroad_observations = 0
         self.history, self.sync = StateHistory(), FrameSync()
         self.session_id = None
         self.route_id = None
@@ -354,6 +358,9 @@ class Observer:
             response.raise_for_status()
             data = await response.json()
         device = data.get('device',{})
+        self.runtime_diagnostics = {'checked_at':time.monotonic(),
+            **{k:device.get(k) if type(device.get(k)) in (bool,int) and device.get(k) in (0,1) else None
+               for k in ('is_onroad','is_offroad','carrot_vision_enabled')}}
         # Never set CarrotVisionEnabled here. The device owner's switch wins.
         self.gpu_admission.update(None)
         model=None
@@ -367,15 +374,27 @@ class Observer:
                 pass
         offroad=device.get('is_offroad') in (True,1) and device.get('is_onroad') in (False,0)
         self.offroad_since=(self.offroad_since or time.monotonic()) if offroad else None
+        self.offroad_observations += int(offroad)
+        diagnostic_link = model.get('jetlink',{}) if isinstance(model,dict) else {}
+        if not isinstance(diagnostic_link,dict):diagnostic_link={}
+        self.runtime_diagnostics.update(model_ok=model.get('ok') if isinstance(model,dict) and type(model.get('ok')) is bool else None,
+            link_state=str(diagnostic_link.get('state'))[:40],
+            link_fresh=diagnostic_link.get('fresh') if type(diagnostic_link.get('fresh')) is bool else None,
+            link_active=diagnostic_link.get('active') if type(diagnostic_link.get('active')) is bool else None,
+            offroad_observations=self.offroad_observations,
+            offroad_for_s=None if self.offroad_since is None else time.monotonic()-self.offroad_since)
         if (getattr(self.args,'cooperative_schedule',None) and offroad and model
                 and time.monotonic()-self.offroad_since>=2
                 and not self.detector.cooperative_prepared and not self.preparation_error):
             link=model.get('jetlink',{})
             if model.get('ok') is True and link.get('fresh') is True and link.get('state')=='ready' and not link.get('active'):
                 try:
+                    self.prepare_attempts += 1
+                    self.prepare_last_deferred = None
                     await asyncio.get_running_loop().run_in_executor(self.executor,self.detector.prepare_cooperative)
                     self.write({'type':'cooperative_prepared','elapsed_s':time.monotonic()-self.started})
-                except (GpuDeferred,FileNotFoundError):pass
+                except (GpuDeferred,FileNotFoundError) as error:
+                    self.prepare_last_deferred = {'kind':type(error).__name__,'reason':str(error)[:250]}
                 except Exception as error:
                     self.preparation_error=str(error)[:250]
                     self.write({'type':'cooperative_prepare_failed','error':self.preparation_error})
