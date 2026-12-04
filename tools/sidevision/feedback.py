@@ -8,16 +8,19 @@ import zipfile
 from .core import sha256
 from .dataset import export_dataset
 
-SCHEMA = 'sidevision-feedback-v1'
+SCHEMA = 'sidevision-feedback-v2'
 MAX_BYTES = 2*1024**3
 
 
 def manual_document(document):
+    from .correction_store import approval
     result = copy.deepcopy(document)
-    result['frames'] = [f for f in result['frames'] if f.get('annotation_origin') == 'user_edited' and f.get('reviewed')]
+    result['frames'] = [f for f in result['frames'] if approval(f)]
+    selected = {f['index'] for f in result['frames']}
+    result['excluded_frame_indices'] = sorted(set(result.get('excluded_frame_indices', [])) - selected)
     result['include_untouched'] = False
     if not result['frames']:
-        raise ValueError('직접 수정한 장면이 없습니다. 상자 삭제·추가·종류/크기를 수정한 뒤 저장하세요.')
+        raise ValueError('확인된 사용자 수정 또는 검토 완료한 AI 수정이 없습니다.')
     return result
 
 
@@ -37,12 +40,13 @@ def package_dataset(dataset, destination, perception=None):
     from .training import inspect_dataset
     dataset, destination = Path(dataset), Path(destination)
     checked = inspect_dataset(dataset, 'train', allow_empty_labels=True)
-    if any(f.get('annotation_origin') != 'user_edited' for f in checked['document']['frames']):
-        raise ValueError('공유 묶음은 직접 수정한 장면만 포함합니다.')
+    from .correction_store import approval
+    if any(not approval(f) for f in checked['document']['frames']):
+        raise ValueError('수정 묶음에는 확인된 정답만 포함할 수 있습니다.')
     files = sorted(p for p in dataset.rglob('*') if p.is_file())
     manifest = {'schema': SCHEMA, 'split': 'train', 'frames': len(checked['document']['frames']),
                 'perception': perception, 'control_enabled': False,
-                'note': 'Contains original scene images and manual box corrections; no automatic upload.',
+                'note': 'Private correction package; preserves human/assistant provenance; no public upload.',
                 'files': {p.relative_to(dataset).as_posix(): {'sha256': sha256(p), 'bytes': p.stat().st_size} for p in files}}
     with zipfile.ZipFile(destination, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('feedback-manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -71,7 +75,7 @@ def import_feedback(archive_path, output):
         if archive.getinfo('feedback-manifest.json').file_size > 4*1024**2:
             raise ValueError('Manifest too large')
         manifest = json.loads(archive.read('feedback-manifest.json'))
-        if manifest.get('schema') != SCHEMA or manifest.get('split') != 'train' or manifest.get('control_enabled') is not False:
+        if manifest.get('schema') not in (SCHEMA, 'sidevision-feedback-v1') or manifest.get('split') != 'train' or manifest.get('control_enabled') is not False:
             raise ValueError('지원하지 않는 수정자료 형식입니다.')
         expected = {'feedback-manifest.json', *('dataset/'+p for p in manifest['files'])}
         if set(names) != expected:
@@ -96,8 +100,9 @@ def import_feedback(archive_path, output):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(archive.read('dataset/'+name))
     checked = inspect_dataset(output, 'train', allow_empty_labels=True)
-    if len(checked['document']['frames']) != manifest['frames'] or any(f.get('annotation_origin')!='user_edited' for f in checked['document']['frames']):
-        raise ValueError('직접 수정한 장면 명세가 다릅니다.')
+    from .correction_store import approval
+    if len(checked['document']['frames']) != manifest['frames'] or any(not approval(f) for f in checked['document']['frames']):
+        raise ValueError('확인된 수정 장면 명세가 다릅니다.')
     (output/'feedback-import.json').write_text(json.dumps({'archive_sha256':sha256(archive_path),'manifest':manifest},ensure_ascii=False,indent=2),encoding='utf-8')
     return output
 

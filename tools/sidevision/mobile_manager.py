@@ -35,7 +35,7 @@ CHANNEL_URL = BASE_URL + 'updates/channel.json'
 MAX_BYTES = 8 << 20
 VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
 PLATFORM = {'architecture': 'aarch64', 'l4t': '36.4.7', 'python': '3.10'}
-MANAGER_VERSION = '2026.12.04.mobile5'
+MANAGER_VERSION = '2026.12.04.mobile6'
 MAINTENANCE_URL = 'http://192.168.60.1:7000/api/sidevision/maintenance'
 
 
@@ -580,6 +580,49 @@ def restart_check(root, active, check=None, progress=None):
     raise RuntimeError('새 인식 앱의 실행 버전 또는 Wi-Fi 화면 확인에 실패했습니다.')
 
 
+def learning_data_preflight(root, source, target):
+    """Data stays inside its application version; only the active copy moves."""
+    origin = plain(folder(root, source)/'sidevision-data')
+    destination = plain(folder(root, target)/'sidevision-data')
+    allowed = plain(home(root)/'releases')
+    if allowed not in origin.parents or allowed not in destination.parents:
+        raise ValueError('Learning data move escaped application folders')
+    if destination.exists():
+        raise ValueError('Target application already contains learning data; preserve both copies for inspection')
+    if origin.exists():
+        if not origin.is_dir(): raise ValueError('Learning data is not a directory')
+        for directory, folders, files in os.walk(origin, followlinks=False):
+            for name in folders + files: plain(Path(directory)/name)
+
+
+def move_learning_data(root, source, target, create=False):
+    """An atomic directory rename preserves revisions without per-update copies."""
+    origin = plain(folder(root, source)/'sidevision-data')
+    destination = plain(folder(root, target)/'sidevision-data')
+    if not origin.exists():
+        if create and not destination.exists():
+            destination.mkdir(mode=0o700)
+            if os.name != 'nt': os.chown(destination, root.stat().st_uid, root.stat().st_gid)
+        return {'files': 0, 'created': bool(create)}
+    learning_data_preflight(root, source, target)
+    identities = {}
+    for directory, _, files in os.walk(origin, followlinks=False):
+        for name in files:
+            p = plain(Path(directory)/name); s = p.stat()
+            identities[p.relative_to(origin).as_posix()] = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_nlink)
+    origin.rename(destination)
+    for name, expected in identities.items():
+        s = plain(destination/name).stat()
+        if (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_nlink) != expected:
+            raise ValueError('Learning data changed during application move')
+    if os.name != 'nt':
+        for parent in (origin.parent, destination.parent):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+    return {'files': len(identities), 'from': source, 'to': target, 'identity_verified': True}
+
+
 def activate(root, version, sequence, restart, check=None, clock=boot_id):
     """Caller holds update_lock. Durable pointer, verified rollback and boot recovery."""
     check = check or MaintenanceGate()
@@ -587,11 +630,14 @@ def activate(root, version, sequence, restart, check=None, clock=boot_id):
     if before.get('transaction'): raise RuntimeError('이전 중단 작업을 먼저 복구하세요.')
     if before['active'] == version: return before
     check()
-    pending = {**before, 'active': version, 'transaction': {'before': before, 'boot_id': clock()}}
+    learning_data_preflight(root, before['active'], version)
+    pending = {**before, 'active': version, 'transaction': {'before': before, 'boot_id': clock(), 'learning_data_move': True}}
     durable(home(root)/'selection.json', pending)
     try:
+        move_learning_data(root, before['active'], version, create=True)
         check(); restart(); check()
     except BaseException as error:
+        move_learning_data(root, version, before['active'])
         durable(home(root)/'selection.json', before)
         recovered = False
         try: check(); restart(); recovered = True
@@ -610,6 +656,8 @@ def recover(root):
     value = state(root)
     if value.get('transaction'):
         old = value['transaction']['before']; verified_folder(root, old['active'])
+        if value['transaction'].get('learning_data_move'):
+            move_learning_data(root, value['active'], old['active'])
         durable(home(root)/'selection.json', old)
         durable(home(root)/'last-result.json', {'state': 'interrupted_recovered', 'restored': old['active'], 'time': time.time()})
 
@@ -835,6 +883,8 @@ UMask=0022
 
 
 def ensure_worker(root):
+    if state(root).get('transaction') and not updater_running(root):
+        with update_lock(root): recover(root)
     path = plain(root/'systemd'/WORKER)
     if path.read_text() != worker_unit(root): raise ValueError('Update worker unit differs')
     runtime = Path('/run/systemd/system')/WORKER

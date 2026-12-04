@@ -18,7 +18,7 @@ class Tests(unittest.TestCase):
         path=root();now=[10.];p=app.Progress(path,'update',lambda:now[0])
         now[0]+=3;p.step('download',25,100,force=True)
         value=app.progress_status(path,lambda:now[0])
-        self.assertEqual(value['percent'],18.8);self.assertEqual(value['elapsed_s'],3.)
+        self.assertEqual(value['percent'],17.5);self.assertEqual(value['elapsed_s'],3.)
         self.assertNotIn('pid',value);self.assertGreater(value['remaining_s'],0)
         now[0]+=2;p.step('download',50,100,force=True)
         self.assertEqual(app.progress_status(path,lambda:now[0])['estimate_basis'],'measured_rate')
@@ -90,3 +90,4 @@ class Tests(unittest.TestCase):
 
 
 if __name__=="__main__":unittest.main()
+

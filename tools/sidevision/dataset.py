@@ -21,7 +21,8 @@ def validate_annotations(document):
         if type(index) is not int or index < 0 or index in seen:
             raise ValueError('프레임 번호가 잘못되었거나 중복되었습니다.')
         seen.add(index)
-        if frame.get('reviewed') is not True:
+        from .correction_store import approval
+        if frame.get('reviewed') is not True and approval(frame) != 'assistant_reviewed':
             raise ValueError('내보낼 장면을 학습 포함으로 표시하세요.')
         w, h = frame['width'], frame['height']
         if type(w) is not int or type(h) is not int or min(w, h) <= 0:

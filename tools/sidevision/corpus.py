@@ -81,8 +81,13 @@ class Corpus:
             for frame,(image,label) in zip(frames,train['pairs']):
                 old=self.db.execute('SELECT image,label,annotation FROM samples WHERE source=? AND frame=?',(key,frame['index'])).fetchone()
                 origin=frame.get('annotation_origin','legacy_reviewed')
-                if old and origin=='model_unreviewed' and json.loads(old[2]).get('annotation_origin','legacy_reviewed')!='model_unreviewed':
-                    changes['preserved_manual']+=1;continue
+                if old:
+                    from .correction_store import approval
+                    prior_annotation=json.loads(old[2])
+                    preserve = origin=='model_unreviewed' and prior_annotation.get('annotation_origin','legacy_reviewed')!='model_unreviewed'
+                    preserve |= approval(prior_annotation)=='human_confirmed' and approval(frame)=='assistant_reviewed'
+                    if preserve:
+                        changes['preserved_manual']+=1;continue
                 image_hash=self.object(image,'images','.png');label_hash=self.object(label,'labels','.txt')
                 annotation=json.dumps(frame,ensure_ascii=False,sort_keys=True)
                 if old and (image_hash,label_hash,annotation)==old:
@@ -104,12 +109,23 @@ class Corpus:
             if result.get('continuation_accepted') is False or result.get('validation_regressed') is True:
                 continue
             model=Path(result['model'])
+            if result.get('model_data_relative'):
+                from .correction_store import plain
+                relative=Path(result['model_data_relative'])
+                if relative.is_absolute() or '..' in relative.parts:
+                    raise ValueError('Invalid model location in cumulative library')
+                model=plain(self.root.parent/relative)
             if not model.is_file() or sha256(model)!=result['sha256']:
                 raise ValueError('이전 학습 모델이 없거나 변경되었습니다. 모델 파일을 원래 위치에 복구하세요.')
-            return result
+            return {**result,'model':str(model)}
         return None
 
     def record_result(self, output, result, snapshot=None):
+        result=dict(result)
+        try:
+            result['model_data_relative']=Path(result['model']).absolute().relative_to(self.root.parent).as_posix()
+        except ValueError:
+            pass
         with self.db:
             self.db.execute('INSERT INTO experiments(created,output,result) VALUES (?,?,?)',
                 (time.time(),str(output),json.dumps(result,ensure_ascii=False)))

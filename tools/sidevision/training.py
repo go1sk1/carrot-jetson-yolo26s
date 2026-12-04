@@ -12,6 +12,27 @@ class TrainingCancelled(Exception):
     pass
 
 
+def training_class_map(names):
+    """Preserve the pretrained head and align editor labels to its actual names."""
+    names = dict(enumerate(names)) if isinstance(names, list) else {int(k): v for k, v in names.items()}
+    if set(names) != set(range(len(names))) or len(set(names.values())) != len(names):
+        raise ValueError('모델의 물체 종류 매핑이 잘못되었습니다.')
+    reverse = {name: index for index, name in names.items()}
+    if not set(CLASSES.values()) <= set(reverse):
+        raise ValueError('모델이 편집기의 6종 물체를 모두 지원하지 않습니다.')
+    return names, {i: reverse[name] for i, name in enumerate(CLASSES.values())}
+
+
+def remap_labels(text, mapping):
+    lines = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) != 5 or int(fields[0]) not in mapping:
+            raise ValueError('학습 라벨의 물체 종류가 잘못되었습니다.')
+        lines.append(str(mapping[int(fields[0])])+' '+' '.join(fields[1:]))
+    return '\n'.join(lines)+ ('\n' if lines else '')
+
+
 def inspect_dataset(directory, expected_split, allow_empty_labels=False):
     directory = Path(directory).resolve(strict=True)
     status = json.loads((directory / 'export-status.json').read_text(encoding='utf-8'))
@@ -61,11 +82,19 @@ def validate_settings(config):
 
 
 def train_model(config):
+    from .correction_store import program_data_lease
+    with program_data_lease():
+        return _train_model(config)
+
+
+def _train_model(config):
     validate_settings(config)
     cumulative = config.get('cumulative', True)
-    train = inspect_dataset(config['train_dataset'], 'train', allow_empty_labels=cumulative)
+    train = inspect_dataset(config['train_dataset'], 'train', allow_empty_labels=cumulative) if config.get('train_dataset') else None
+    if train is None and not cumulative:
+        raise ValueError('누적학습을 끄면 학습 자료를 지정해야 합니다.')
     val = inspect_dataset(config['validation_dataset'], 'val')
-    check_separation(train, val)
+    if train is not None: check_separation(train, val)
     base_model = Path(config['model']).resolve(strict=True)
     output = Path(config['output']).resolve()
     if output.exists():
@@ -90,18 +119,27 @@ def train_model(config):
         comparison_model = resolve_model('auto', profile_path)[0] if active else None
         corpus_summary = None
         previous=None
-        corpus_root = Path(config.get('corpus_root',Path(__file__).resolve().parents[2]/'sidevision-data/training-library'))
+        from .correction_store import Store, corpus_path, data_root
+        corpus_root = corpus_path(config)
         if cumulative:
             from .corpus import Corpus, TrainingLease
             lease=TrainingLease(corpus_root)
             state('accumulating')
             cancelled()
             library=Corpus(corpus_root)
+            correction_root = Path(config.get('correction_store', data_root()/'corrections'))
+            corrections = Store(correction_root) if (correction_root/'catalog.sqlite3').is_file() else None
             try:
-                corpus_summary=library.merge(train,val)
+                if train is not None:
+                    if corrections: corrections.check_training_input(train)
+                    corpus_summary=library.merge(train,val)
+                correction_sync = corrections.replay_into(library,val) if corrections else None
+                corpus_summary={**(corpus_summary or {}), **library.stats(), **({'correction_sync':correction_sync} if correction_sync else {})}
                 previous=library.latest_model()
                 train=library.snapshot(pending_only=True)
-            finally:library.close()
+            finally:
+                if corrections: corrections.close()
+                library.close()
             if not train['pairs']:
                 result={'state':'unchanged','model':previous['model'] if previous else None,'corpus':corpus_summary,
                         'note':'새로 추가되거나 정답이 바뀐 프레임이 없어 학습을 건너뛰었습니다.'}
@@ -113,7 +151,17 @@ def train_model(config):
                 return result
             if previous:base_model=Path(previous['model'])
             check_separation(train,val)
-        manifest = {'config': config, 'starting_model':str(base_model), 'base_model_sha256': sha256(base_model), 'data': {}, 'corpus':corpus_summary}
+        from .runtime import configure_runtime
+        configure_runtime()
+        from ultralytics import YOLO
+        model = YOLO(str(base_model))
+        names, label_mapping = training_class_map(model.names)
+        comparison_model = comparison_model or str(base_model)
+        comparison_names, _ = training_class_map(YOLO(comparison_model).names)
+        if comparison_names != names:
+            raise ValueError('비교 모델과 시작 모델의 종류 매핑이 다릅니다. 같은 계열로 비교하세요.')
+        manifest = {'config': config, 'starting_model':str(base_model), 'base_model_sha256': sha256(base_model),
+                    'model_names': names, 'editor_to_model_ids': label_mapping, 'data': {}, 'corpus':corpus_summary}
         for split, dataset in [('train', train), ('val', val)]:
             cancelled()
             image_dir, label_dir = output/'data/images'/split, output/'data/labels'/split
@@ -124,7 +172,7 @@ def train_model(config):
                 stem=dataset['names'][position] if 'names' in dataset else image.stem
                 destination_image=image_dir/(stem+'.png');destination_label=label_dir/(stem+'.txt')
                 shutil.copyfile(image, destination_image)
-                shutil.copyfile(label, destination_label)
+                destination_label.write_text(remap_labels(label.read_text(encoding='utf-8'), label_mapping), encoding='utf-8')
                 entries.append({'image':destination_image.name,'image_sha256':sha256(destination_image),
                                 'label_sha256':sha256(destination_label)})
             manifest['data'][split] = {'source_hashes': sorted(dataset['source_hashes']), 'files': entries,
@@ -133,10 +181,7 @@ def train_model(config):
         import yaml
         data_file = output/'dataset.yaml'
         data_file.write_text(yaml.safe_dump({'path':str(output/'data'), 'train':'images/train','val':'images/val',
-            'names':dict(enumerate(CLASSES.values()))}, allow_unicode=True), encoding='utf-8')
-        from .runtime import configure_runtime
-        configure_runtime()
-        from ultralytics import YOLO
+            'names':names}, allow_unicode=True), encoding='utf-8')
         previous_metrics=None
         if base_model:
             comparison_model = comparison_model or str(base_model)
@@ -147,7 +192,6 @@ def train_model(config):
                 device=str(config['device']),workers=0,plots=False,project=str(output),name='previous-validation',rect=False,half=False)
             previous_metrics={str(k):float(v) for k,v in measured.results_dict.items()}
             del baseline
-        model = YOLO(str(base_model))
         def batch_callback(trainer):
             cancelled()
         def epoch_callback(trainer):
@@ -161,6 +205,7 @@ def train_model(config):
                     device=str(config['device']), workers=0, amp=False, cache=False,
                     project=str(output), name='fit', exist_ok=False, optimizer='AdamW',
                     seed=0, deterministic=True, patience=5, plots=False, save=True,
+                    lr0=0.0001, lrf=0.1,
                     close_mosaic=0, mosaic=0.0, mixup=0.0, resume=False)
         cancelled()
         best = Path(model.trainer.best)

@@ -46,15 +46,15 @@ class ProbeTests(unittest.TestCase):
 
     def test_log_tail_filters_boot_unit_and_secrets(self):
         rows=[{'boot_id':'old','unit':details.UNIT,'message':'old failure'},
-              {'boot_id':'now','unit':'other','message':'unrelated'},
-              {'boot_id':'now','unit':details.UNIT,'message':'token=secret-value observer exited'},
-              {'boot_id':'now','transport':'kernel','message':'oom-kill: killed process 123'}]
+              {'boot_id':'0123456789abcdef0123456789abcdef','unit':'other','message':'unrelated'},
+              {'boot_id':'0123456789abcdef0123456789abcdef','unit':details.UNIT,'message':'token=secret-value observer exited'},
+              {'boot_id':'0123456789abcdef0123456789abcdef','transport':'kernel','message':'oom-kill: killed process 123'}]
         data=b'\n'.join(json.dumps(r).encode() for r in rows)
         stream=io.BytesIO(data);stream.fileno=lambda:999
         path=Path('/fixed/diagnostics/events-12345678901234567890-1234abcd.jsonl')
         with patch.object(Path,'is_symlink',return_value=False),patch.object(Path,'iterdir',return_value=iter([path])), \
              patch.object(Path,'open',return_value=stream),patch.object(details.os,'fstat',return_value=SimpleNamespace(st_size=len(data))):
-            result=details.recent_events('/fixed','now')
+            result=details.recent_events('/fixed','0123456789abcdef0123456789abcdef')
         text=json.dumps(result)
         self.assertEqual(len(result),2);self.assertNotIn('secret-value',text)
         self.assertNotIn('old failure',text);self.assertNotIn('unrelated',text)
@@ -119,3 +119,4 @@ class HttpDetailsTests(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__=='__main__':unittest.main()
+

@@ -92,6 +92,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(result['version'],'2026.12.03.1')
 
     def test_successful_activation_retains_previous(self):
+        for name in ('baseline-installed','v1'):(self.home/'releases'/name).mkdir()
         calls=[]
         with app.update_lock(self.root):
             result=app.activate(self.root,'v1',1,lambda:calls.append('restart'),check=lambda:None,clock=lambda:'boot')
@@ -99,6 +100,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(calls,['restart']);self.assertNotIn('transaction',app.state(self.root))
 
     def test_health_failure_rolls_back_and_restarts_previous(self):
+        for name in ('baseline-installed','v1'):(self.home/'releases'/name).mkdir()
         calls=[]
         def restart():
             calls.append(app.state(self.root)['active'])
@@ -115,6 +117,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(app.state(self.root),self.original);self.assertEqual(calls,[])
 
     def test_onroad_transition_restores_pointer_without_restart(self):
+        for name in ('baseline-installed','v1'):(self.home/'releases'/name).mkdir()
         checks=[];restarts=[]
         def check():
             checks.append(1)
