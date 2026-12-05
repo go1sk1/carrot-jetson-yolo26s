@@ -461,6 +461,8 @@ class Observer:
         from aiortc import RTCPeerConnection, RTCConfiguration, RTCSessionDescription, RTCBundlePolicy
         if aiortc.__version__ != '1.15.0':
             raise RuntimeError('Frame timestamp adapter requires tested aiortc 1.15.0')
+        from .webrtc_rate_guard import install_rate_guard
+        install_rate_guard()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[],bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
         session = uuid.uuid4().hex
         self.session_id = session
