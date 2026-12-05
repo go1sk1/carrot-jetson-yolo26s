@@ -27,7 +27,11 @@ def same_origin(request):
         ip = ipaddress.ip_address(host.rsplit(':', 1)[0])
         local = ipaddress.ip_address(request.transport.get_extra_info('sockname')[0])
     except (ValueError, TypeError, AttributeError): return False
-    return (ip == local and request.headers.get('Origin') == 'http://' + host
+    # Official userspace Tailscale forwards incoming TCP to loopback. Trust only
+    # this device's freshly read VPN IP, never arbitrary 100.64/10 Host headers.
+    network = request.app.get('viewer_network')
+    local_address = ip == local or (local.is_loopback and network is not None and network.local_vpn_address(ip))
+    return (local_address and request.headers.get('Origin') == 'http://' + host
             and request.content_type == 'application/json')
 
 

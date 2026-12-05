@@ -100,6 +100,8 @@ def application(preview, status, installation_root=None, *, comma_endpoint=None,
     app = web.Application(middlewares=[headers], client_max_size=4096)
     app.router.add_get('/', page)
     app.router.add_get('/api/frame', snapshot)
+    from .viewer_network import add_routes as add_network_routes
+    add_network_routes(app, viewer_port)
     details_task=None
     details_cache={}
     details_at=0

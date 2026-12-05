@@ -20,7 +20,7 @@ RETRYABLE={'stale_vehicle_state','vehicle_moving','accelerator_pressed','station
 
 
 def fixed_command(root, action):
-    if Path(root) != ROOT or action not in ('install', 'reboot', 'auto-manager'):
+    if Path(root) != ROOT or action not in ('install', 'reboot', 'shutdown', 'auto-manager'):
         raise ValueError('Unsupported setup request')
     source = plain(Path(__file__).absolute().parents[2])
     if source.parent != plain(ROOT/'app-updater/releases'):
@@ -158,7 +158,7 @@ def add_routes(app, root):
         except (ValueError, TypeError):
             return web.json_response({'error': '잘못된 요청입니다.'}, status=400)
         if (not isinstance(data, dict) or set(data) != {'action'} or
-                data['action'] not in ('install', 'reboot')):
+                data['action'] not in ('install', 'reboot', 'shutdown')):
             return web.json_response({'error': '지원하지 않는 요청입니다.'}, status=400)
         if task and not task.done():
             return web.json_response({'error': '설정 작업이 진행 중입니다.'}, status=409)
