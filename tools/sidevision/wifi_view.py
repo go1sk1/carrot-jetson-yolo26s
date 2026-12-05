@@ -32,6 +32,7 @@ class Preview:
             'processing_ms': record['processing_ms'],
             'receive_to_result_ms': record['receive_to_result_ms'],
             'source_frame_id': record.get('source_frame_id'),
+            'trial_capture': {k:v for k,v in record.get('trial_capture',{}).items() if k!='source_context'},
             'shadow_decision': {k:v for k,v in record.get('shadow_decision',{}).items()
                                 if k not in ('source_context','candidate_plan','baseline_plan','coefficients')},
             'jpeg': base64.b64encode(jpeg).decode('ascii'),
@@ -68,6 +69,7 @@ class Preview:
                  and age is not None and 0 <= age <= .75)
         return {
             'state': state['state'], 'simulation': state.get('simulation', False),
+            'trial_capture': state.get('trial_capture',{'enabled':False}),
             'reason': str(state.get('reason', ''))[:300],
             'fresh': fresh, 'age_ms': None if age is None else round(age * 1000),
             'frame': frame if fresh else None,
@@ -100,6 +102,9 @@ def application(preview, status, installation_root=None, *, comma_endpoint=None,
     app = web.Application(middlewares=[headers], client_max_size=4096)
     app.router.add_get('/', page)
     app.router.add_get('/api/frame', snapshot)
+    async def trial_status(request):
+        return web.json_response(status().get('trial_capture',{'enabled':False}),headers={'Cache-Control':'no-store'})
+    app.router.add_get('/api/trial',trial_status)
     from .viewer_network import add_routes as add_network_routes
     add_network_routes(app, viewer_port)
     details_task=None
@@ -167,7 +172,9 @@ def main():
                 diagnostics = lambda: diagnostic_snapshot(self)
                 diagnostic_details = lambda: diagnostic_collect(self,settings_root(self.args),time.monotonic)
                 status = lambda: {'state': self.state, 'session': self.session_id,
-                                  'simulation': self.args.simulation, 'reason': diagnostics()['message']}
+                                  'simulation': self.args.simulation, 'reason': diagnostics()['message'],
+                                  'trial_capture': {**(self.trial.status() if self.trial else {'enabled':False,'reason':self.trial_error}),
+                                    'recorder':{k:v for k,v in (self.recorder.state if self.recorder else {}).items() if k in ('state','saved','skipped','error')}}}
                 runner = web.AppRunner(application(self.wifi_preview, status, settings_root(self.args),
                                        comma_endpoint=self.args.endpoint, viewer_port=config['port'], diagnostics=diagnostics,
                                        diagnostic_details=diagnostic_details),

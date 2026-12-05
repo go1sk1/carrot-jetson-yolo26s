@@ -79,6 +79,8 @@ def snapshot(observer, clock=time.monotonic):
         'prepare_attempts':getattr(observer,'prepare_attempts',None),
         'prepare_last_deferred':getattr(observer,'prepare_last_deferred',None),
         'comma':dict(getattr(observer,'runtime_diagnostics',{})),
+        'trial_capture':observer.trial.status() if getattr(observer,'trial',None) else
+                        {'enabled':False,'reason':getattr(observer,'trial_error',None)},
         'counts': {key: finite(observer.counts.get(key)) for key in
-            ('received', 'processed', 'gpu_deferred', 'stale_dropped', 'stream_requests', 'reconnections')},
+            ('received', 'processed', 'gpu_deferred', 'stale_dropped', 'stream_requests', 'reconnections', 'recording_errors')},
     }

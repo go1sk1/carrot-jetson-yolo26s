@@ -11,7 +11,7 @@ class ResearchSampler:
         if not self.enabled:return []
         t=row.get('received_monotonic_s');fid=row.get('source_frame_id')
         if not isinstance(t,(int,float)) or not math.isfinite(t):self.reset();return []
-        shadow=row.get('shadow_decision',{});packet=shadow.get('source_context',{})
+        shadow=row.get('trial_capture',row.get('shadow_decision',{}));packet=shadow.get('source_context',{})
         summary=row.get('perception_features') or {}
         values=summary.get('values')
         if (shadow.get('vehicle_control_enabled') is not False or packet.get('vehicle_control_enabled') is not False

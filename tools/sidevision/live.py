@@ -192,11 +192,25 @@ class Observer:
             self.meta['review_rules_sha256'] = sha256(Path(__file__).with_name('learning_events.py'))
             self.recorder = EventRecorder(args.review_spool, self.meta)
             atomic_json(args.output/'meta.json',self.meta)
+        self.trial = None
+        self.trial_error = None
+        try:
+            from .trial_capture import TrialCapture, configuration
+            trial_config = configuration(getattr(args,'installation_root',None) or args.engine.parent.parent)
+            if trial_config:
+                self.trial = TrialCapture(trial_config,args.endpoint)
+                self.meta['trial_capture'] = self.trial.status()
+                self.meta['research_period_s'] = trial_config.get('normal_period_s',180)
+                self.meta['research_sampling'] = 'Bounded normal reference and driver-input context; not automatic error labels'
+                if self.recorder:
+                    self.recorder.research.period = trial_config.get('normal_period_s',180)
+        except Exception as error:
+            self.trial_error = str(error)[:200]
         self.shadow = None
         self.shadow_error = None
         self.shadow_log_at = 0
         self.shadow_log_reason = None
-        if getattr(args, 'shadow_config', None):
+        if getattr(args, 'shadow_config', None) and self.trial is None:
             try:
                 from .shadow_decision import ShadowDecision
                 self.shadow = ShadowDecision(args.shadow_config,args)
@@ -205,6 +219,7 @@ class Observer:
                 self.shadow_error = str(error)[:250]
                 self.write({'type':'shadow_start_failed','reason':self.shadow_error})
             atomic_json(args.output/'meta.json',self.meta)
+        atomic_json(args.output/'meta.json',self.meta)
         self.transition('starting')
 
     def transition(self, state, reason=''):
@@ -229,6 +244,7 @@ class Observer:
             'cooperative_prepared':self.detector.cooperative_prepared,
             'cooperative_prepare_error':self.preparation_error,
             'simulation':self.args.simulation,'result_fresh':valid,
+            'trial_capture':self.trial.status() if getattr(self,'trial',None) else {'enabled':False,'reason':getattr(self,'trial_error',None)},
             'shadow_decision':self.shadow.status() if self.shadow else {'enabled':False,'reason':self.shadow_error},
             'last_result_age_ms':None if age is None else age*1000,
             'elapsed_s':now-self.started,'session':self.session_id,'counts':self.counts,
@@ -340,8 +356,25 @@ class Observer:
             elif self.shadow_error:
                 record['shadow_decision'] = {'available':False,'vehicle_control_enabled':False,
                                             'reason':self.shadow_error}
+            if getattr(self,'trial',None):
+                record['trial_capture'] = await self.trial.evaluate(record)
+                now = time.monotonic()
+                record['receive_to_result_ms'] = (now-received)*1000
+                if session != self.session_id or now-received > .5:
+                    self.counts['stale_dropped'] += 1
+                    continue
             if self.recorder:
-                record['review_reasons'] = self.recorder.observe(record.copy(),jpeg,masks)
+                try:
+                    record['review_reasons'] = self.recorder.observe(record.copy(),jpeg,masks)
+                except Exception as error:
+                    # Optional evidence storage must not terminate the viewer.
+                    self.recorder.state.update(state='write_failed',error=str(error)[:200],
+                        skipped=self.recorder.state.get('skipped',0)+1)
+                    self.counts['recording_errors'] = self.counts.get('recording_errors',0)+1
+                    record['review_reasons'] = []
+                    if time.monotonic() >= getattr(self,'recording_log_at',0):
+                        logging.exception('Review recording unavailable; preview continues')
+                        self.recording_log_at = time.monotonic()+5
             else:
                 record['jpeg_offset'],record['jpeg_length'] = self.preview.tell(),len(jpeg)
                 self.preview.write(jpeg)
@@ -384,6 +417,8 @@ class Observer:
                         self.gpu_admission.update(model)
             except (aiohttp.ClientError,asyncio.TimeoutError,ValueError):
                 pass
+        if getattr(self,'trial',None):
+            self.trial.update_selection(model)
         resident=bool(getattr(self.args,'resident_socket',None))
         if resident:
             await asyncio.get_running_loop().run_in_executor(self.executor,self.detector.refresh)
@@ -581,6 +616,8 @@ class Observer:
 
     async def run(self):
         loop = asyncio.get_running_loop()
+        if self.trial:
+            await self.trial.start()
         if self.shadow:
             await self.shadow.start()
         for name in (signal.SIGINT,signal.SIGTERM):
@@ -608,6 +645,8 @@ class Observer:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
+            if self.trial:
+                await self.trial.close()
             if self.shadow:
                 await self.shadow.close()
             # Wait for any in-flight CUDA work before closing its buffers.
